@@ -25,8 +25,9 @@ CONTAINER_URI_PREFIXES = ('x-rincon-cpcontainer:', 'x-rincon-playlist:', 'file:/
 # restarted from a snapshot; interrupting them for an announcement would end them.
 UNRESTORABLE_URI_PREFIXES = ('x-sonos-vli:', 'x-sonos-htastream:', 'x-rincon-stream:')
 CLIP_POLL_SECONDS = 0.25
-# Play blocks until a radio stream has buffered, often longer than the 5 s
-# request timeout used for other commands.
+# Starting playback is slow: SetAVTransportURI resolves service streams (TuneIn)
+# through the Sonos cloud and Play blocks until the stream has buffered. Both
+# often take longer than the 5 s request timeout used for other commands.
 STREAM_START_TIMEOUT = 20.0
 TUNEIN_DESC = 'SA_RINCON65031_'
 TUNEIN_DIDL = (
@@ -35,6 +36,18 @@ TUNEIN_DIDL = (
     'xmlns:r="urn:schemas-rinconnetworks-com:metadata-1-0/" '
     'xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/">'
     '<item id="F00092020{id}" parentID="L" restricted="true">'
+    '<dc:title>{title}</dc:title>'
+    '<upnp:class>object.item.audioItem.audioBroadcast</upnp:class>'
+    '<desc id="cdudn" nameSpace="urn:schemas-rinconnetworks-com:metadata-1-0/">{desc}</desc>'
+    '</item></DIDL-Lite>')
+
+# What soco's play_uri sends for a bare URI with a title (announcement clips).
+TITLE_DIDL = (
+    '<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" '
+    'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" '
+    'xmlns:r="urn:schemas-rinconnetworks-com:metadata-1-0/" '
+    'xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/">'
+    '<item id="R:0/0/0" parentID="R:0/0" restricted="true">'
     '<dc:title>{title}</dc:title>'
     '<upnp:class>object.item.audioItem.audioBroadcast</upnp:class>'
     '<desc id="cdudn" nameSpace="urn:schemas-rinconnetworks-com:metadata-1-0/">{desc}</desc>'
@@ -216,11 +229,9 @@ class SonosSpeaker:
             self._call('queueing the favorite', self._play_container,
                        self.coordinator, favorite)
             return
-        timeout = self._start_timeout() if self.is_radio(favorite) else None
-        extra = {'timeout': timeout} if timeout else {}
         self._call('playing the favorite',
-                   lambda: self.coordinator.play_uri(favorite['uri'], meta=favorite['meta'],
-                                                     **extra))
+                   lambda: self._play_uri(self.coordinator, favorite['uri'],
+                                          meta=favorite['meta']))
 
     @staticmethod
     def _play_container(coordinator, favorite: dict) -> None:
@@ -234,6 +245,21 @@ class SonosSpeaker:
     def _start_timeout(self) -> float:
         return max(float(self.timeout), STREAM_START_TIMEOUT)
 
+    def _play_uri(self, coordinator, uri: str, meta: str = '', title: str = '') -> None:
+        """``coordinator.play_uri`` with the stream-start timeout on both requests.
+
+        soco's ``play_uri`` forwards ``timeout`` only to Play, so SetAVTransportURI
+        kept the 5 s default and timed out while Sonos was still resolving the
+        TuneIn station.
+        """
+        if not meta and title:
+            meta = TITLE_DIDL.format(title=escape(title), desc=TUNEIN_DESC)
+        timeout = self._start_timeout()
+        coordinator.avTransport.SetAVTransportURI(
+            [('InstanceID', 0), ('CurrentURI', uri), ('CurrentURIMetaData', meta)],
+            timeout=timeout)
+        coordinator.play(timeout=timeout)
+
     def play_tunein(self, station_id: str, title: str) -> None:
         """Play a TuneIn station by guide id (``s15990``).
 
@@ -246,8 +272,7 @@ class SonosSpeaker:
         meta = TUNEIN_DIDL.format(id=station_id, title=escape(title or station_id),
                                   desc=TUNEIN_DESC)
         self._call(f'playing TuneIn station {station_id}',
-                   lambda: self.coordinator.play_uri(uri, meta=meta,
-                                                     timeout=self._start_timeout()))
+                   lambda: self._play_uri(self.coordinator, uri, meta=meta))
 
     def current_channel(self) -> str:
         """Name of the playing radio station, '' for queue playback or on error."""
@@ -302,10 +327,10 @@ class SonosSpeaker:
                              str(snapshot.media_uri or '').split('?', 1)[0][:60])
                     return False
             try:
-                coordinator.play_uri(url, title=title)
+                self._play_uri(coordinator, url, title=title)
                 self._wait_clip(coordinator, max_seconds)
             finally:
-                # play_uri replaces the transport URI before it starts playing, so a
+                # _play_uri replaces the transport URI before it starts playing, so a
                 # clip Sonos cannot fetch must still give the previous music back.
                 if snapshot is not None:
                     if after == 'paused' and snapshot.transport_state != 'STOPPED':

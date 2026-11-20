@@ -40,15 +40,17 @@ spec:
             - name: http
               containerPort: 8000
               protocol: TCP
+          # /api/version, not /api/tags: hailo-ollama logs one line per stored model
+          # on every /api/tags call (~120 lines/min from probes alone).
           readinessProbe:
             httpGet:
-              path: /api/tags
+              path: /api/version
               port: http
             initialDelaySeconds: 3
             periodSeconds: 10
           livenessProbe:
             httpGet:
-              path: /api/tags
+              path: /api/version
               port: http
             initialDelaySeconds: 15
             periodSeconds: 30
@@ -92,7 +94,7 @@ spec:
               protocol: TCP
           readinessProbe:
             httpGet:
-              path: /api/tags
+              path: /api/version
               port: tools
             periodSeconds: 10
           securityContext:

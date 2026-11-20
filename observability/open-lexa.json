@@ -4,7 +4,7 @@
   "description": "Stan workloadów, zasoby, logi i trace’y Open Lexa.",
   "tags": ["open-lexa"],
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "timezone": "browser",
   "refresh": "30s",
   "time": {"from": "now-1h", "to": "now"},
@@ -56,16 +56,56 @@
       "fieldConfig": {"defaults": {"unit": "percent", "min": 0, "max": 100}}
     },
     {
+      "id": 9, "title": "Błędy (zakres czasu)", "type": "stat",
+      "description": "Linie ERROR/CRITICAL (Python), E (hailo-ollama) i nieobsłużone wyjątki whisper-api. Liczone z treści linii: detected_level w Loki oznacza błędy Pythona jako „unknown”.",
+      "gridPos": {"h": 6, "w": 4, "x": 0, "y": 17},
+      "datasource": {"type": "loki", "uid": "loki"},
+      "targets": [{"refId": "A", "expr": "sum(count_over_time({namespace=\"open-lexa\"} |~ `^\\S+ \\S+ (ERROR|CRITICAL) |^\\x1b\\[\\d+m E |^Exception occurred during processing` [$__range])) or vector(0)", "queryType": "instant"}],
+      "fieldConfig": {"defaults": {"unit": "none", "decimals": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1}]}}},
+      "options": {"colorMode": "background", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}}
+    },
+    {
+      "id": 10, "title": "Ostrzeżenia (zakres czasu)", "type": "stat",
+      "description": "Linie WARNING (Python) i W (hailo-ollama).",
+      "gridPos": {"h": 6, "w": 4, "x": 4, "y": 17},
+      "datasource": {"type": "loki", "uid": "loki"},
+      "targets": [{"refId": "A", "expr": "sum(count_over_time({namespace=\"open-lexa\"} |~ `^\\S+ \\S+ WARNING |^\\x1b\\[\\d+m W ` [$__range])) or vector(0)", "queryType": "instant"}],
+      "fieldConfig": {"defaults": {"unit": "none", "decimals": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}]}}},
+      "options": {"colorMode": "background", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}}
+    },
+    {
+      "id": 11, "title": "Błędy i ostrzeżenia w czasie", "type": "timeseries",
+      "gridPos": {"h": 6, "w": 16, "x": 8, "y": 17},
+      "datasource": {"type": "loki", "uid": "loki"},
+      "targets": [
+        {"refId": "A", "expr": "sum by (container) (count_over_time({namespace=\"open-lexa\"} |~ `^\\S+ \\S+ (ERROR|CRITICAL) |^\\x1b\\[\\d+m E |^Exception occurred during processing` [$__auto]))", "legendFormat": "błędy · {{container}}", "queryType": "range"},
+        {"refId": "B", "expr": "sum by (container) (count_over_time({namespace=\"open-lexa\"} |~ `^\\S+ \\S+ WARNING |^\\x1b\\[\\d+m W ` [$__auto]))", "legendFormat": "ostrzeżenia · {{container}}", "queryType": "range"}
+      ],
+      "fieldConfig": {
+        "defaults": {"unit": "none", "decimals": 0, "min": 0, "custom": {"drawStyle": "bars", "fillOpacity": 80, "stacking": {"mode": "normal", "group": "A"}}},
+        "overrides": [{"matcher": {"id": "byFrameRefID", "options": "A"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "red"}}]}, {"matcher": {"id": "byFrameRefID", "options": "B"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "orange"}}]}]
+      },
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "showLegend": true}, "tooltip": {"mode": "multi", "sort": "desc"}}
+    },
+    {
+      "id": 12, "title": "Logi błędów i ostrzeżeń", "type": "logs",
+      "description": "Tylko pierwsza linia rekordu. Traceback i kontekst: panel „Logi Open Lexa” albo Explore; trace_id prowadzi do Tempo.",
+      "gridPos": {"h": 10, "w": 24, "x": 0, "y": 23},
+      "datasource": {"type": "loki", "uid": "loki"},
+      "targets": [{"refId": "A", "expr": "{namespace=\"open-lexa\"} |~ `^\\S+ \\S+ (ERROR|CRITICAL|WARNING) |^\\x1b\\[\\d+m [EW] |^Exception occurred during processing`", "queryType": "range"}],
+      "options": {"showTime": true, "showLabels": true, "showCommonLabels": false, "wrapLogMessage": true, "sortOrder": "Descending"}
+    },
+    {
       "id": 7, "title": "Trace’y receivera", "type": "table",
       "description": "Wybierz trace, aby zobaczyć jego spany w Tempo. Puste wyniki mogą oznaczać brak nowych nagrań.",
-      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 17},
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 33},
       "datasource": {"type": "tempo", "uid": "tempo"},
       "targets": [{"refId": "A", "queryType": "traceql", "tableType": "traces", "query": "{ resource.service.name = \"open-lexa-receiver\" }", "limit": 50}]
     },
     {
       "id": 8, "title": "Logi Open Lexa", "type": "logs",
       "description": "Logi mogą zawierać transkrypcje i dane wrażliwe. Rekordy w aktywnym spanie zawierają trace_id.",
-      "gridPos": {"h": 12, "w": 24, "x": 0, "y": 25},
+      "gridPos": {"h": 12, "w": 24, "x": 0, "y": 41},
       "datasource": {"type": "loki", "uid": "loki"},
       "targets": [{"refId": "A", "expr": "{namespace=\"open-lexa\"}", "queryType": "range"}],
       "options": {"showTime": true, "showLabels": true, "showCommonLabels": false, "wrapLogMessage": true, "sortOrder": "Descending"}

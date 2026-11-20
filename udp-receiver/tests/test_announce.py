@@ -1,3 +1,4 @@
+import re
 import urllib.error
 import urllib.request
 from types import SimpleNamespace as NS
@@ -245,13 +246,20 @@ class Coordinator:
     def __init__(self, states):
         self.states = list(states)
         self.calls = []
+        self.avTransport = NS(SetAVTransportURI=self.set_uri)
 
     def get_current_transport_info(self):
         state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
         return {'current_transport_state': state}
 
-    def play_uri(self, uri, meta='', title='', **kwargs):
-        self.calls.append(('play_uri', uri, title))
+    def set_uri(self, args, timeout=None):
+        args = dict(args)
+        title = re.search(r'<dc:title>(.*?)</dc:title>', args['CurrentURIMetaData']).group(1)
+        self.calls.append(('play_uri', args['CurrentURI'], title))
+        self.timeouts = [timeout]
+
+    def play(self, timeout=None):
+        self.timeouts.append(timeout)
 
     def pause(self):
         self.calls.append(('pause',))
@@ -297,6 +305,7 @@ def test_play_clip_waits_then_applies_restore_policy(monkeypatch, after, restore
     speaker, snapshots = _speaker(monkeypatch, coordinator)
     assert speaker.play_clip('http://h/clips/a.mp3', 'Hej', after=after) is True
     assert coordinator.calls[0] == ('play_uri', 'http://h/clips/a.mp3', 'Hej')
+    assert coordinator.timeouts == [20.0, 20.0]  # both requests, not soco's 5 s default
     assert coordinator.calls[1:] == restored
     assert coordinator.states == ['STOPPED']  # polled until the clip ended
     assert len(snapshots) == (0 if after == 'none' else 1)
@@ -324,10 +333,10 @@ def test_play_clip_restores_music_when_the_clip_fails(monkeypatch):
     coordinator = Coordinator(['PLAYING'])
     speaker, _ = _speaker(monkeypatch, coordinator)
 
-    def fail(uri, meta='', title='', **kwargs):
-        coordinator.calls.append(('play_uri', uri))
+    def fail(args, timeout=None):
+        coordinator.calls.append(('play_uri', dict(args)['CurrentURI']))
         raise RuntimeError('UPnP Error 714: illegal MIME type')
-    coordinator.play_uri = fail
+    coordinator.avTransport.SetAVTransportURI = fail
     with pytest.raises(sonos_module.SonosError):
         speaker.play_clip('http://h/c.mp3', 'x', after='full')
     assert coordinator.calls == [('play_uri', 'http://h/c.mp3'), ('restore', 'PLAYING')]

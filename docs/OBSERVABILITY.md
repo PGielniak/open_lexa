@@ -27,7 +27,10 @@ Grafana dashboard through the cluster's dashboard sidecar:
 kubectl --context default apply -k observability
 ```
 
-It shows Kubernetes availability, CPU, memory, throttling and Loki logs. Its
+It shows Kubernetes availability, CPU, memory, throttling and Loki logs. An
+errors and warnings section counts and lists ERROR/CRITICAL and WARNING lines
+from all Open Lexa containers. The level is matched in the log text itself,
+because Loki's `detected_level` stores Python ERROR lines as `unknown`. Its
 Tempo panel displays traces from the instrumented receiver image;
 there are no stage-latency histograms or p50/p95 panels yet. This component does
 not modify application deployments or require an image rebuild.

@@ -484,10 +484,16 @@ def test_tunein_matching_and_play_uri(monkeypatch):
 
     class Coordinator:
         def __init__(self):
-            self.avTransport = SimpleNamespace(AddURIToQueue=lambda args: played.append(('enqueue', dict(args))))
+            self.avTransport = SimpleNamespace(
+                AddURIToQueue=lambda args: played.append(('enqueue', dict(args))),
+                SetAVTransportURI=self.set_uri)
 
-        def play_uri(self, uri, meta='', **kwargs):
-            played.append((uri, meta, kwargs))
+        def set_uri(self, args, **kwargs):
+            args = dict(args)
+            played.append((args['CurrentURI'], args['CurrentURIMetaData'], kwargs))
+
+        def play(self, **kwargs):
+            played.append(('play', kwargs))
 
         def clear_queue(self):
             played.append(('clear',))
@@ -502,11 +508,60 @@ def test_tunein_matching_and_play_uri(monkeypatch):
     speaker.play_favorite_item({'uri': 'x-rincon-cpcontainer:abc', 'meta': '<DIDL/>'})
     assert played[0][0] == 'x-sonosapi-stream:s15990?sid=254&flags=8224&sn=0'
     assert 'F00092020s15990' in played[0][1] and 'Radio &lt;Zet&gt;' in played[0][1]
+    # Sonos resolves the TuneIn station during SetAVTransportURI, which can take
+    # longer than the 5 s default: both requests get the stream-start timeout.
     assert played[0][2] == {'timeout': 20.0}
-    assert played[1] == ('x-sonosapi-stream:s1', '<DIDL/>', {'timeout': 20.0})
+    assert played[1] == ('play', {'timeout': 20.0})
+    assert played[2] == ('x-sonosapi-stream:s1', '<DIDL/>', {'timeout': 20.0})
+    assert played[3] == ('play', {'timeout': 20.0})
     # A playlist favorite cannot be set as the transport URI (UPnP 714): queue it.
-    assert played[2] == ('clear',)
-    assert played[3][0] == 'enqueue' and played[3][1]['EnqueuedURI'] == 'x-rincon-cpcontainer:abc'
-    assert played[3][1]['EnqueuedURIMetaData'] == '<DIDL/>'
-    assert played[4] == ('play_from_queue', 0)
-    assert len(played) == 5
+    assert played[4] == ('clear',)
+    assert played[5][0] == 'enqueue' and played[5][1]['EnqueuedURI'] == 'x-rincon-cpcontainer:abc'
+    assert played[5][1]['EnqueuedURIMetaData'] == '<DIDL/>'
+    assert played[6] == ('play_from_queue', 0)
+    assert len(played) == 7
+
+
+def test_slow_tunein_resolution_is_not_cut_off_at_the_default_timeout(monkeypatch):
+    """Regression: soco's play_uri sent SetAVTransportURI with its 5 s default
+    timeout, which a speaker resolving a TuneIn station can exceed."""
+    import pytest
+    import requests
+    import soco
+    from soco import services
+    from open_lexa.handlers.sonos.sonos import SonosError, SonosSpeaker
+
+    sent = []
+
+    def post(url, headers=None, data=None, timeout=None, **kwargs):
+        action = headers['SOAPACTION'].strip('"').rsplit('#', 1)[1]
+        sent.append((action, timeout))
+        if timeout is not None and timeout < 6:  # the speaker answers after ~6 s
+            raise requests.exceptions.ReadTimeout(f'Read timed out. (read timeout={timeout})')
+        return SimpleNamespace(status_code=200, headers={}, text=(
+            '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>'
+            f'<u:{action}Response xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/>'
+            '</s:Body></s:Envelope>'))
+
+    monkeypatch.setattr(services.requests, 'post', post)
+    monkeypatch.setattr(soco.SoCo, 'is_coordinator', True)  # play() checks the group
+    # SonosSpeaker._soco() sets this to the configured command timeout (5 s).
+    monkeypatch.setattr(soco.config, 'REQUEST_TIMEOUT', 5.0)
+    device = soco.SoCo('192.168.0.2')
+    speaker = SonosSpeaker('192.168.0.2')
+    monkeypatch.setattr(SonosSpeaker, 'coordinator', property(lambda self: device))
+
+    speaker.play_tunein('s15990', 'Radio ZET')
+    speaker.play_favorite_item({'uri': 'x-sonosapi-stream:s1', 'meta': '<DIDL/>'})
+    assert sent == [('SetAVTransportURI', 20.0), ('Play', 20.0)] * 2
+
+    monkeypatch.setattr(speaker, 'timeout', 1)  # the configured command timeout
+    sent.clear()
+    speaker.play_tunein('s15990', 'Radio ZET')
+    assert sent == [('SetAVTransportURI', 20.0), ('Play', 20.0)]
+
+    def unreachable(self):
+        raise OSError('No route to host')
+    monkeypatch.setattr(SonosSpeaker, 'coordinator', property(unreachable))
+    with pytest.raises(SonosError, match='playing TuneIn station s15990 failed'):
+        speaker.play_tunein('s15990', 'Radio ZET')

@@ -35,4 +35,4 @@ spec:
       emptyDir: {}
   params:
     - name: image
-      value: ghcr.io/pgielniak/open-lexa:nierozumiem
+      value: ghcr.io/pgielniak/open-lexa:sonos-timeout-20261120
