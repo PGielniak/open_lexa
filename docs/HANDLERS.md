@@ -15,6 +15,46 @@ następnie włącz LLM w odbiorniku. Panel publikuje ustawienia w
 `LLM_URL` i `LLM_TIMEOUT`. `--llm-mode` przypina konfigurację środowiskową;
 historyczny tryb `fallback` jest traktowany jak `always`.
 
+## Wybór narzędzia: Chat Completions albo Decisions API
+
+Pole **Wybór narzędzia** (`decider` w `_config/llm.json`, `LLM_DECIDER` w
+środowisku) ma trzy wartości:
+
+| Wartość | Co się dzieje |
+| --- | --- |
+| `chat` (domyślnie) | Jedno zapytanie Chat Completions ze wszystkimi narzędziami (tool calling). |
+| `decisions` | Jedno zapytanie [Decisions API](https://developers.openai.com/api/docs/guides/decisions) (`POST /v1/decisions`, model `decision_model`, domyślnie `gpt-6-luna`) wybiera narzędzie i argumenty z zamkniętej listy. Chat Completions uzupełnia tylko argumenty tekstowe. |
+| `shadow` | Wykonuje decyzję `chat`, a `decisions` liczy w tle i tylko loguje porównanie. Do sprawdzenia zgodności przed przełączeniem. |
+
+Decisions API zwraca wyłącznie wybór z listy, prawdopodobieństwo albo ocenę, więc
+argumenty narzędzia są uzupełniane według ich JSON Schema
+(`udp-receiver/src/open_lexa/tool_agent.py`):
+
+| Argument w schemacie | Skąd wartość |
+| --- | --- |
+| brak argumentów (stop, pauza, następny…) | nic do uzupełnienia, jedno zapytanie |
+| `enum`, `boolean` | pytanie `choice` w tym samym zapytaniu |
+| `string` z `examples` (np. stacje radiowe z ustawień Sonos) | `choice` z listy + „inna”; „inna” → Chat Completions |
+| `integer` | liczba z transkrypcji (cyfry i liczebniki: „na trzydzieści”, „o pięć”) w zakresie `minimum`/`maximum`; brak albo kilka liczb → Chat Completions (dla opcjonalnych brak = pominięty) |
+| opcjonalny tekst (np. `play_spotify.search_query`) | pytanie `predicate` „czy wypowiedź podaje wartość”; tak → Chat Completions |
+| wymagany tekst (np. `queue_spotify.search_query`) | Chat Completions |
+
+Chat Completions w tym kroku dostaje tylko wybrane narzędzie z wymuszonym
+`tool_choice`, więc prompt jest krótki. Wybór `none` albo pewność poniżej
+**progu pewności** (`decision_threshold`, domyślnie 0,6) kończy się komunikatem
+„nie zrozumiałam”; niepewny argument z listy trafia do Chat Completions. Gdy
+zapytanie Decisions się nie powiedzie, odbiornik wraca do pełnego Chat Completions
+(log `decision_fallback`).
+
+Decisions API jest dostępne tylko w OpenAI, więc `decisions` i `shadow` wymagają
+URL-a `https://api.openai.com/v1`; Gemma na Hailo (`open-lexa-llm`) zostaje
+modelem do rozmowy w Open WebUI. Wynik `agent` w archiwum zawiera pole
+`decision` (`source`: `llm`, `decisions`, `decisions+extract` albo
+`llm_fallback`, oraz `confidence` i `duration_ms`), a w trybie `shadow` także
+`shadow` z porównaniem (`agree_tool`, `agree_args`; odbiornik czeka na nie do 2 s,
+liczniki `shadow_agree`/`shadow_disagree` są w `/healthz`). Logi:
+`decision_request`, `decision_result`, `extract_request`, `decision_shadow`.
+
 Sekcja **Sonos / Spotify** konfiguruje wbudowany serwer narzędzi. W sekcji
 **Zewnętrzne serwery MCP** można dodać URL Streamable HTTP i opcjonalny token
 Bearer. Konfiguracja jest publikowana w `_config/handlers.json`, np.:

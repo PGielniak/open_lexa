@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import random
 import re
+from dataclasses import replace
 
 from ..base import CommandHandler, HandlerConfigError, HandlerResult, MCPTool
 from .sonos import SonosError, SonosSpeaker
@@ -172,6 +173,23 @@ class SonosHandler(CommandHandler):
         if self._tunein is None:
             self._tunein = self.tunein_factory(timeout=float(self.timeout) * 2)
         return self._tunein
+
+    def list_tools(self) -> list[MCPTool]:
+        """Static tools, with the configured stations as ``examples`` for ``station``.
+
+        The Decisions API turns ``examples`` into a closed choice (plus "other"),
+        so known stations need no text generation; chat models get them as hints.
+        """
+        stations = _station_list([self.default_radio, *self.radio_stations])
+        tools = []
+        for tool in super().list_tools():
+            if tool.name == 'play_radio':
+                schema = dict(tool.input_schema)
+                properties = dict(schema['properties'])
+                properties['station'] = {**properties['station'], 'examples': stations}
+                tool = replace(tool, input_schema={**schema, 'properties': properties})
+            tools.append(tool)
+        return tools
 
     # --- introspection ----------------------------------------------------------------
 

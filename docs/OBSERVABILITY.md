@@ -32,8 +32,26 @@ errors and warnings section counts and lists ERROR/CRITICAL and WARNING lines
 from all Open Lexa containers. The level is matched in the log text itself,
 because Loki's `detected_level` stores Python ERROR lines as `unknown`. Its
 Tempo panel displays traces from the instrumented receiver image;
-there are no stage-latency histograms or p50/p95 panels yet. This component does
-not modify application deployments or require an image rebuild.
+stage latencies other than tool selection have no p50/p95 panels yet. This
+component does not modify application deployments or require an image rebuild.
+
+The **Wybór narzędzia: Chat Completions vs Decisions API** section compares the
+two ways of choosing an MCP tool (see [HANDLERS.md](HANDLERS.md)). All panels are
+LogQL over receiver logs, so they need the receiver image that logs
+`agent_decision`:
+
+- p50/p95 decision time per path (`agent_decision source=` `llm`, `decisions`,
+  `decisions+extract`, `llm_fallback`), as a range summary and over time;
+- p50/p95 of the individual API calls: `llm_request` (chat with every tool),
+  `decision_request` (Decisions API) and `extract_request` (chat with one forced
+  tool);
+- share of decisions per path, fallbacks to chat (`decision_fallback`);
+- Decisions confidence p10/p50 (`decision_result`) for tuning the threshold;
+- in `shadow` mode: agreement rate, agreement over time and a log of
+  disagreements (`decision_shadow`).
+
+Percentiles from `quantile_over_time` are computed over individual log lines and
+are noisy with few utterances; widen the time range for a stable comparison.
 
 ### End-to-end request timings
 
