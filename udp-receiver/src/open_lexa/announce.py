@@ -1,7 +1,8 @@
-"""Spoken confirmations on the Sonos speaker before an MCP tool runs.
+"""Spoken confirmations on the Sonos speaker around an MCP tool call.
 
-After the LLM picks a tool (and before the dispatcher executes it) the receiver
-plays a short phrase such as "Okej, uruchamiam Spotify"; when the LLM picks no
+After the LLM picks a tool the receiver plays a short phrase such as "Okej,
+uruchamiam Spotify" (see :func:`order` for whether it plays before, during or
+after the tool); when the LLM picks no
 tool it plays "Sorry, nie zrozumiałam", and when the request or the tool
 fails it plays "Przepraszam, coś poszło nie tak" (the ``failed`` phrase may
 contain ``{error}``, replaced by the error message). Phrases are synthesised once with an
@@ -77,19 +78,40 @@ DEFAULT_PHRASES = {key: text for key, _, text in PHRASES}
 # only add seconds and a blip of the previous music.
 REPLACES_PLAYBACK = frozenset({'play_music', 'play_spotify', 'play_radio',
                                'play_default_radio', 'play_random_radio'})
-# Restore the source and position without resuming it.
+# The music should stop at once: the tool runs first, then the clip ('park': a
+# local queue is put back, a radio stream only on resume, see SonosSpeaker._park).
 STOPS_PLAYBACK = frozenset({'stop', 'pause'})
+# Run before the clip so the clip's snapshot/restore keeps the change (a
+# volume or track change made while the clip plays would be restored away).
+ACTION_FIRST = STOPS_PLAYBACK | frozenset({'volume_up', 'volume_down', 'volume_set',
+                                           'next_track', 'previous_track'})
 
 CLIP_NAME = re.compile(r'[0-9a-f]{24}\.mp3')
 
 
 def restore_mode(key: str) -> str:
-    """'none', 'paused' or 'full': what to do with the previous playback after the clip."""
+    """'none', 'park' or 'full': what to do with the previous playback after the clip."""
     if key in REPLACES_PLAYBACK:
         return 'none'
     if key in STOPS_PLAYBACK:
-        return 'paused'
+        return 'park'
     return 'full'
+
+
+def order(key: str, *, overlaps: bool = False) -> str:
+    """When the confirmation for tool ``key`` plays relative to the tool itself.
+
+    ``'after'``: the tool runs first (stop, pause, volume, next/previous).
+    ``'overlap'``: the clip plays while the tool does its lookups; the handler
+    (``overlaps``, see ``MCPServer.overlaps_announcement``) waits for the clip
+    to end before it starts the new playback. ``'before'``: clip, then tool
+    (resume, queue_spotify, unknown and remote tools).
+    """
+    if key in ACTION_FIRST:
+        return 'after'
+    if key in REPLACES_PLAYBACK and overlaps:
+        return 'overlap'
+    return 'before'
 
 
 def error_phrase(template: str, error: str | None) -> str:

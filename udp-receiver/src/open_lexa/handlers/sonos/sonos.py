@@ -9,10 +9,16 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
+from contextvars import ContextVar
 from xml.sax.saxutils import escape
 
 LOG = logging.getLogger('open_lexa.handlers.sonos')
+
+# Session id of the command being handled, for ``sonos_step`` timing lines.
+# Set by the handler; background threads receive it explicitly.
+LOG_SESSION: ContextVar[str | None] = ContextVar('sonos_log_session', default=None)
 
 
 # Sonos favorites with these URIs are radio stations (TuneIn, plain streams).
@@ -25,10 +31,22 @@ CONTAINER_URI_PREFIXES = ('x-rincon-cpcontainer:', 'x-rincon-playlist:', 'file:/
 # restarted from a snapshot; interrupting them for an announcement would end them.
 UNRESTORABLE_URI_PREFIXES = ('x-sonos-vli:', 'x-sonos-htastream:', 'x-rincon-stream:')
 CLIP_POLL_SECONDS = 0.25
+# Announcement clips served by the receiver (announce.start_clip_server).
+CLIP_URI = re.compile(r'/clips/[0-9a-f]{24}\.mp3$')
 # Starting playback is slow: SetAVTransportURI resolves service streams (TuneIn)
 # through the Sonos cloud and Play blocks until the stream has buffered. Both
 # often take longer than the 5 s request timeout used for other commands.
 STREAM_START_TIMEOUT = 20.0
+# Radio Play is only waited on this long. Sonos answers Play once the stream
+# has buffered (7-13 s measured); a read timeout after the request was sent
+# means "still starting", not a failure. The first_playing watcher confirms it.
+PLAY_ACK_TIMEOUT = 3.0
+# Background watcher for the time until the transport first reports PLAYING
+# (logging only, never delays the tool).
+STREAM_WATCH_SECONDS = 45.0
+STREAM_WATCH_POLL = 0.5
+# Sonos favorites rarely change; repeated radio commands skip the listing.
+FAVORITES_TTL = 300.0
 TUNEIN_DESC = 'SA_RINCON65031_'
 TUNEIN_DIDL = (
     '<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" '
@@ -58,13 +76,58 @@ class SonosError(RuntimeError):
     """Speaker unreachable, or Sonos refused the operation."""
 
 
+# Stop/pause confirmations play after the action (``play_clip(after='park')``).
+# When they replaced a stream (radio), the clip stays on the transport and the
+# stream is remembered here, reinstated only by a later resume
+# (:meth:`SonosSpeaker.play`). Keyed by speaker IP: the announcer and the
+# handler use separate SonosSpeaker objects. Lost on a receiver restart, in
+# which case resume has nothing to resume.
+_PARKED: dict[str, dict] = {}
+_PARKED_LOCK = threading.Lock()
+
+
+def _ms(seconds: float) -> int:
+    return round(max(0.0, seconds) * 1000)
+
+
+def _uri_scheme(uri: str) -> str:
+    return (uri or '').split(':', 1)[0] if ':' in (uri or '') else '-'
+
+
+def _is_read_timeout(exc: BaseException) -> bool:
+    """The request reached the speaker but the answer did not arrive in time."""
+    try:
+        from requests.exceptions import ReadTimeout
+    except ImportError:  # pragma: no cover - requests ships with soco
+        return False
+    return isinstance(exc, ReadTimeout)
+
+
+def _daemon(target, *args) -> None:
+    threading.Thread(target=target, args=args, daemon=True, name='sonos-stream-watch').start()
+
+
+def _is_illegal_mime_type(exc: Exception) -> bool:
+    """UPnP 714: Sonos will not set this URI as the transport source."""
+    return (str(getattr(exc, 'error_code', '') or '') == '714'
+            or 'UPnP Error 714' in str(exc))
+
+
 class SonosSpeaker:
+    # Overridable in tests: the watcher thread, its clock and its sleep.
+    watch_stream_start = True
+    _spawn = staticmethod(_daemon)
+    _clock = staticmethod(time.monotonic)
+    _sleep = staticmethod(time.sleep)
+
     def __init__(self, ip: str, timeout: float = 5.0):
         if not ip:
             raise SonosError('no speaker IP configured')
         self.ip = ip
         self.timeout = timeout
         self._device = None
+        self._favorites_cache: tuple[float, object] | None = None  # (fetched_at, raw result)
+        self._stream_generation = 0
 
     def _soco(self):
         if self._device is None:
@@ -119,8 +182,24 @@ class SonosSpeaker:
 
     # --- transport ----------------------------------------------------------------
 
-    def play(self) -> None:
-        self._call('play', lambda: self.coordinator.play())
+    def play(self) -> bool:
+        """Resume playback; False when only a parked announcement clip is left to play."""
+        def run() -> bool:
+            coordinator = self.coordinator
+            with _PARKED_LOCK:
+                parked = _PARKED.pop(self.ip, None)
+            uri = str((coordinator.avTransport.GetMediaInfo([('InstanceID', 0)]) or {})
+                      .get('CurrentURI') or '')
+            if not CLIP_URI.search(uri):
+                coordinator.play()  # anything played since the stop: resume it as is
+                return True
+            if not parked or not parked['uri']:
+                LOG.info('sonos_resume_skipped reason=only_announcement_clip')
+                return False
+            LOG.info('sonos_resume_unpark uri=%s', parked['uri'].split('?', 1)[0][:60])
+            self._play_uri(coordinator, parked['uri'], meta=parked['meta'])
+            return True
+        return self._call('play', run)
 
     def _transport_state(self, device) -> str:
         return str((device.get_current_transport_info() or {}).get('current_transport_state') or '')
@@ -162,12 +241,29 @@ class SonosSpeaker:
 
     # --- sources ------------------------------------------------------------------
 
-    def favorites(self) -> list[dict]:
-        result = self._call('listing Sonos favorites',
-                            lambda: self._soco().get_sonos_favorites())
-        return [{'title': item.get('title') or '', 'uri': item.get('uri') or '',
+    def favorites(self, *, refresh: bool = False) -> list[dict]:
+        """Sonos favorites, cached for ``FAVORITES_TTL`` seconds."""
+        started = self._clock()
+        cache = self._favorites_cache
+        cached = (not refresh and cache is not None
+                  and started - cache[0] < FAVORITES_TTL)
+        status = 'error'
+        try:
+            if cached:
+                result = cache[1]
+            else:
+                result = self._call('listing Sonos favorites',
+                                    lambda: self._soco().get_sonos_favorites())
+                self._favorites_cache = (self._clock(), result)
+            status = 'ok'
+        finally:
+            LOG.info('sonos_step session=%s step=favorites cached=%d status=%s duration_ms=%d',
+                     LOG_SESSION.get() or '-', cached, status, _ms(self._clock() - started))
+        # Untitled favorites are unusable by name and would fuzzy-match anything.
+        return [{'title': str(item.get('title')).strip(), 'uri': item.get('uri') or '',
                  'meta': item.get('meta') or ''}
-                for item in (result or {}).get('favorites', []) if item.get('uri')]
+                for item in (result or {}).get('favorites', [])
+                if item.get('uri') and str(item.get('title') or '').strip()]
 
     @staticmethod
     def is_radio(favorite: dict) -> bool:
@@ -178,19 +274,34 @@ class SonosSpeaker:
     def radio_favorites(self) -> list[dict]:
         return [favorite for favorite in self.favorites() if self.is_radio(favorite)]
 
-    def find_favorite(self, name: str, *, radio_only_fuzzy: bool = False) -> dict | None:
-        """Exact title match first, then a substring match (optionally radio only)."""
-        favorites = self.favorites()
+    def find_favorite(self, name: str, *, radio_only_fuzzy: bool = False,
+                      refresh_on_miss: bool = False) -> dict | None:
+        """Exact title match first, then a substring match (optionally radio only).
+
+        ``refresh_on_miss`` re-reads a cached listing once before giving up, for
+        callers that fail on a miss (a favorite added in the last few minutes).
+        """
+        cache = self._favorites_cache
+        found = self._match_favorite(self.favorites(), name, radio_only_fuzzy)
+        # Only a listing served from the cache can be stale.
+        if found is None and refresh_on_miss and cache is not None and cache is self._favorites_cache:
+            found = self._match_favorite(self.favorites(refresh=True), name, radio_only_fuzzy)
+        return found
+
+    def _match_favorite(self, favorites: list[dict], name: str,
+                        radio_only_fuzzy: bool) -> dict | None:
         needle = (name or '').casefold().strip()
         if not needle:
             return None
+        # An untitled favorite would fuzzy-match every name ('' in needle).
+        favorites = [favorite for favorite in favorites if favorite['title'].strip()]
         for favorite in favorites:
             if favorite['title'].casefold().strip() == needle:
                 return favorite
         for favorite in favorites:
             if radio_only_fuzzy and not self.is_radio(favorite):
                 continue
-            title = favorite['title'].casefold()
+            title = favorite['title'].casefold().strip()
             if needle in title or title in needle:
                 return favorite
         return None
@@ -198,7 +309,7 @@ class SonosSpeaker:
     def play_favorite(self, name: str | None = None) -> str:
         """Play a Sonos favorite by (fuzzy) title; None plays the first one."""
         if name:
-            chosen = self.find_favorite(name)
+            chosen = self.find_favorite(name, refresh_on_miss=True)
             if chosen is None:
                 favorites = self.favorites()
                 if not favorites:
@@ -223,15 +334,35 @@ class SonosSpeaker:
                 or 'object.container' in (favorite.get('meta') or ''))
 
     def play_favorite_item(self, favorite: dict) -> None:
+        if self.is_radio(favorite):
+            self._call('playing the favorite',
+                       lambda: self._start_stream(self.coordinator, favorite['uri'],
+                                                  favorite['meta'], source='favorite'))
+            return
         if self.is_container(favorite):
             # SetAVTransportURI on a container fails with UPnP 714 "Illegal
             # MIME-Type": replace the queue with it and play from the start.
             self._call('queueing the favorite', self._play_container,
                        self.coordinator, favorite)
             return
-        self._call('playing the favorite',
-                   lambda: self._play_uri(self.coordinator, favorite['uri'],
-                                          meta=favorite['meta']))
+        self._call('playing the favorite', self._play_item, self.coordinator, favorite)
+
+    def _play_item(self, coordinator, favorite: dict) -> None:
+        """Single track/episode as the transport URI; queue it if Sonos refuses.
+
+        A playlist/album favorite whose URI prefix and metadata do not reveal a
+        container is rejected by SetAVTransportURI with UPnP 714 "Illegal
+        MIME-Type" before anything plays; the queue accepts both containers and
+        single items, so retry there.
+        """
+        try:
+            self._play_uri(coordinator, favorite['uri'], meta=favorite.get('meta') or '')
+        except Exception as exc:
+            if not _is_illegal_mime_type(exc):
+                raise
+            LOG.info('sonos_favorite_queue_fallback uri=%s',
+                     str(favorite.get('uri') or '').split('?', 1)[0][:60])
+            self._play_container(coordinator, favorite)
 
     @staticmethod
     def _play_container(coordinator, favorite: dict) -> None:
@@ -260,6 +391,84 @@ class SonosSpeaker:
             timeout=timeout)
         coordinator.play(timeout=timeout)
 
+    def _start_stream(self, coordinator, uri: str, meta: str, *, source: str) -> None:
+        """Start a radio stream without waiting for it to buffer.
+
+        SetAVTransportURI keeps the long stream-start timeout and every error
+        from it fails the command. Play is sent with ``PLAY_ACK_TIMEOUT``: a UPnP
+        fault or connection error is still a failure, but a *read* timeout means
+        the speaker accepted the request and is buffering, so the command
+        succeeds. A background watcher logs when the transport reaches PLAYING.
+        """
+        session = LOG_SESSION.get() or '-'
+        scheme = _uri_scheme(uri)
+        started = self._clock()
+        status = 'error'
+        try:
+            coordinator.avTransport.SetAVTransportURI(
+                [('InstanceID', 0), ('CurrentURI', uri), ('CurrentURIMetaData', meta)],
+                timeout=self._start_timeout())
+            status = 'ok'
+        finally:
+            LOG.info('sonos_step session=%s step=set_uri source=%s scheme=%s status=%s '
+                     'duration_ms=%d', session, source, scheme, status,
+                     _ms(self._clock() - started))
+        self._stream_generation += 1
+        generation = self._stream_generation
+        play_started = self._clock()
+        status = 'error'
+        try:
+            coordinator.play(timeout=PLAY_ACK_TIMEOUT)
+            status = 'ok'
+        except Exception as exc:
+            if not _is_read_timeout(exc):
+                raise
+            status = 'pending'
+        finally:
+            LOG.info('sonos_step session=%s step=play source=%s scheme=%s status=%s '
+                     'duration_ms=%d', session, source, scheme, status,
+                     _ms(self._clock() - play_started))
+        if self.watch_stream_start:
+            try:
+                self._spawn(self._watch_stream, coordinator, generation, started,
+                            session, source, scheme)
+            except Exception:
+                LOG.warning('sonos_stream_watch_unavailable', exc_info=True)
+
+    def _watch_stream(self, coordinator, generation: int, started: float,
+                      session: str, source: str, scheme: str) -> None:
+        """Log the time from SetAVTransportURI until PLAYING. Never raises."""
+        status, state, seen_transitioning, answered = 'timeout', '', False, False
+        try:
+            while self._clock() - started < STREAM_WATCH_SECONDS:
+                if generation != self._stream_generation:
+                    status = 'superseded'
+                    break
+                try:
+                    state = self._transport_state(coordinator)
+                    answered = True
+                except Exception as exc:
+                    # A busy speaker can time out one poll; keep measuring.
+                    state = type(exc).__name__
+                else:
+                    if state == 'PLAYING':
+                        status = 'playing'
+                        break
+                    if state == 'TRANSITIONING':
+                        seen_transitioning = True
+                    elif seen_transitioning and state in ('STOPPED', 'PAUSED_PLAYBACK'):
+                        status = 'stopped'
+                        break
+                self._sleep(STREAM_WATCH_POLL)
+        except Exception as exc:
+            status, state = 'error', type(exc).__name__
+        if status == 'timeout' and not answered:
+            status = 'error'
+        log = LOG.info if status in ('playing', 'superseded') else LOG.warning
+        log('sonos_step session=%s step=first_playing source=%s scheme=%s status=%s '
+            'state=%s duration_ms=%d', session, source, scheme, status, state or '-',
+            _ms(self._clock() - started))
+
     def play_tunein(self, station_id: str, title: str) -> None:
         """Play a TuneIn station by guide id (``s15990``).
 
@@ -272,7 +481,7 @@ class SonosSpeaker:
         meta = TUNEIN_DIDL.format(id=station_id, title=escape(title or station_id),
                                   desc=TUNEIN_DESC)
         self._call(f'playing TuneIn station {station_id}',
-                   lambda: self._play_uri(self.coordinator, uri, meta=meta))
+                   lambda: self._start_stream(self.coordinator, uri, meta, source='tunein'))
 
     def current_channel(self) -> str:
         """Name of the playing radio station, '' for queue playback or on error."""
@@ -310,15 +519,22 @@ class SonosSpeaker:
         """Play a short clip, wait for it to end, then handle the previous playback.
 
         ``after`` is ``'none'`` (the next command replaces playback), ``'paused'``
-        (restore the source and position without resuming) or ``'full'`` (restore
-        and resume if it was playing). Returns False when the clip was skipped
+        (restore the source and position without resuming), ``'full'`` (restore
+        and resume if it was playing) or ``'park'`` (playback was just stopped:
+        put a local queue back without a full snapshot, leave a stream for a
+        later :meth:`play`, see :meth:`_park`). Returns False when the clip was skipped
         because the current source could not be restored afterwards.
         """
         def run() -> bool:
             from soco.snapshot import Snapshot
             coordinator = self.coordinator
-            snapshot = None
-            if after != 'none':
+            snapshot = queue = None
+            if after == 'park':
+                parked = self._park(coordinator)
+                if parked is None:
+                    return False
+                queue = parked if 'position' in parked else None
+            elif after != 'none':
                 snapshot = Snapshot(coordinator)
                 snapshot.snapshot()
                 if (snapshot.transport_state in ('PLAYING', 'TRANSITIONING')
@@ -339,8 +555,55 @@ class SonosSpeaker:
                         snapshot.restore()
                     except Exception:
                         LOG.warning('sonos_clip_restore_failed', exc_info=True)
+                if queue is not None:
+                    try:
+                        self._restore_queue(coordinator, queue)
+                    except Exception:
+                        LOG.warning('sonos_clip_restore_failed', exc_info=True)
             return True
         return self._call('playing the announcement', run)
+
+    def _park(self, coordinator) -> dict | None:
+        """What the clip replaces after a stop/pause; None when the clip would end it.
+
+        Two cheap reads instead of a full Snapshot. A local queue is returned
+        and put back right after the clip (a few fast local calls), so the
+        Sonos app, the play button and next/previous keep working. A stream is
+        not restored: putting a TuneIn station back takes seconds, so it is
+        remembered in ``_PARKED`` and restarted only by a voice resume (the app
+        or the play button would replay the clip instead).
+        """
+        media = coordinator.avTransport.GetMediaInfo([('InstanceID', 0)]) or {}
+        uri = str(media.get('CurrentURI') or '')
+        cloud_queue = uri.startswith('x-rincon-queue:') and not uri.endswith('#0')
+        if uri.startswith(UNRESTORABLE_URI_PREFIXES) or cloud_queue:
+            # Even paused, Connect/AirPlay/TV sessions end once the clip replaces them.
+            LOG.info('sonos_clip_skipped reason=unrestorable_source uri=%s',
+                     uri.split('?', 1)[0][:60])
+            return None
+        if uri.startswith('x-rincon-queue:'):
+            track = coordinator.get_current_track_info() or {}
+            position = str(track.get('playlist_position') or '')
+            return {'uri': uri, 'position': int(position) if position.isdigit() else 1,
+                    'seek': str(track.get('position') or '')}
+        with _PARKED_LOCK:
+            if CLIP_URI.search(uri):
+                # A second stop/pause: keep the stream remembered by the first one.
+                record = _PARKED.get(self.ip) or {'uri': '', 'meta': ''}
+            else:
+                record = {'uri': uri, 'meta': str(media.get('CurrentURIMetaData') or '')}
+            _PARKED[self.ip] = record
+        return record
+
+    @staticmethod
+    def _restore_queue(coordinator, queue: dict) -> None:
+        """Select the queue track and position again without starting playback."""
+        coordinator.play_from_queue(max(queue['position'], 1) - 1, start=False)
+        if re.fullmatch(r'\d+:\d\d:\d\d', queue.get('seek') or ''):
+            try:
+                coordinator.seek(queue['seek'])
+            except Exception:
+                LOG.warning('sonos_clip_seek_failed', exc_info=True)
 
     def _wait_clip(self, coordinator, max_seconds: float) -> None:
         """Block until the clip stops (it must have started first), capped by ``max_seconds``."""

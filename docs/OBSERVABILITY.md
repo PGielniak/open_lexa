@@ -102,8 +102,11 @@ minimum/maximum are observed values, not histogram estimates.
 The receiver logs `request_tool_total session=… tool=… status=… duration_ms=…`
 using a monotonic clock, from the first accepted UDP packet until the MCP dispatch
 returns. This includes UDP assembly/retries, queue wait, STT, tool discovery, LLM,
-any pre-tool announcement and the tool call. It excludes archiving, post-tool
-error announcements, recording on the ESP32 and transport before the first packet.
+the part of the confirmation clip the tool waited for and the tool call. It
+excludes archiving, confirmations played after the tool (stop, pause, volume,
+next/previous), error announcements, recording on the ESP32 and transport before
+the first packet. `announce_wait session=… tool=… order=before|overlap|after
+duration_ms=…` shows how long that tool waited on its confirmation clip.
 Completed dispatches of all statuses are included; empty transcripts, no-tool
 decisions, pre-dispatch failures, dropped recordings and missing receive timestamps
 produce no timing sample. Days without samples remain empty rather than zero.

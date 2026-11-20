@@ -302,7 +302,7 @@ def worker(jobs: queue.Queue, transcriber: Transcriber | None, language: str,
                 for result in results:
                     LOG.info('stt_backend session=%s role=%s backend=%s model=%s status=%s duration_ms=%s',
                              session, result.role or '-', result.backend, result.model or '-',
-                             'failed' if result.error else 'ok',
+                             result.status,
                              result.latency_ms if result.latency_ms is not None else '-')
                     if result.error:
                         LOG.warning('STT %s failed: %s', result.role or result.backend, result.error)

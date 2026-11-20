@@ -20,10 +20,13 @@ from __future__ import annotations
 import logging
 import random
 import re
+import threading
+import time
 from dataclasses import replace
 
-from ..base import CommandHandler, HandlerConfigError, HandlerResult, MCPTool
-from .sonos import SonosError, SonosSpeaker
+from ..base import (CommandHandler, HandlerConfigError, HandlerResult, MCPTool,
+                    wait_for_announcement)
+from .sonos import LOG_SESSION, SonosError, SonosSpeaker
 from .spotify import SpotifyClient, SpotifyError
 from .tunein import TuneInClient, TuneInError, compact, is_generic_radio
 
@@ -59,6 +62,12 @@ DEFAULT_RADIO = 'Radio Zet'
 DEFAULT_RADIO_STATIONS = ('Radio Zet', 'RMF FM', 'Radio 357', 'Radio Nowy Świat',
                           'Antyradio', 'TOK FM', 'Chillizet', 'ESKA')
 RANDOM_RADIO_ATTEMPTS = 3
+# Resolved TuneIn stations per spoken name; guide ids are stable for months.
+STATION_CACHE_TTL = 24 * 3600.0
+
+
+def _warm_thread(target) -> None:
+    threading.Thread(target=target, daemon=True, name='sonos-warm').start()
 
 
 def _station_list(value) -> list[str]:
@@ -87,6 +96,8 @@ class SonosHandler(CommandHandler):
     version = '1'
     intents = INTENTS
     priority = 50
+    # Lookups run while the confirmation clip plays; playback waits for its end.
+    overlaps_announcement = True
     tools = tuple(
         MCPTool(name, description, {
             'type': 'object', 'properties': properties,
@@ -128,6 +139,10 @@ class SonosHandler(CommandHandler):
     _speaker = None
     _spotify = None
     _tunein = None
+    # Pre-fetch favorites and the default station after configure (off in tests).
+    warm_cache = True
+    _spawn = staticmethod(_warm_thread)
+    _clock = staticmethod(time.monotonic)
 
     def __init__(self) -> None:
         super().__init__()
@@ -153,6 +168,22 @@ class SonosHandler(CommandHandler):
         self._speaker = None
         self._spotify = None
         self._tunein = None
+        self._stations: dict[str, tuple[float, dict]] = {}
+        if self.enabled and self.warm_cache:
+            speaker, tunein = self.speaker, self.tunein  # built here, used by the thread
+            self._spawn(lambda: self._warm(speaker, tunein))
+
+    def _warm(self, speaker, tunein) -> None:
+        """Fill the favorites and default-station caches before the first command."""
+        started = self._clock()
+        try:
+            if speaker.find_favorite(self.default_radio, radio_only_fuzzy=True) is None:
+                self._find_station(self.default_radio, tunein)
+        except Exception as exc:
+            LOG.warning('sonos_warm status=failed error=%s', exc)
+            return
+        LOG.info('sonos_warm status=ok duration_ms=%d',
+                 round((self._clock() - started) * 1000))
 
     @property
     def speaker(self) -> SonosSpeaker:
@@ -209,12 +240,15 @@ class SonosHandler(CommandHandler):
     def handle(self, request) -> HandlerResult:
         if not self.enabled:
             return HandlerResult.skipped('sonos handler is disabled')
+        token = LOG_SESSION.set(request.session)
         try:
             return self._handle(request)
         except (SonosError, SpotifyError, TuneInError) as exc:
             LOG.exception('sonos_tool_error session=%s tool=%s',
                           request.session or '-', request.tool)
             return HandlerResult.failed(str(exc))
+        finally:
+            LOG_SESSION.reset(token)
 
     def _handle(self, request) -> HandlerResult:
         intent = request.intent
@@ -245,7 +279,8 @@ class SonosHandler(CommandHandler):
             self.speaker.pause()
             return HandlerResult.handled('Pauza')
         if intent == 'resume':
-            self.speaker.play()
+            if self.speaker.play() is False:
+                return HandlerResult.skipped('nothing to resume')
             return HandlerResult.handled('Wznawiam')
         if intent == 'next_track':
             self.speaker.next()
@@ -262,6 +297,7 @@ class SonosHandler(CommandHandler):
         if not query:
             return self._play_default(source_label='Spotify')
         result = self._resolve_spotify(query, request.text)
+        wait_for_announcement()
         self.speaker.play_spotify(result['uri'], result['title'])
         return HandlerResult.handled(f"Gram {result['title']} ze Spotify", **result)
 
@@ -297,13 +333,35 @@ class SonosHandler(CommandHandler):
         """Sonos favorite (exact, then radio substring) first, then TuneIn search."""
         favorite = self.speaker.find_favorite(name, radio_only_fuzzy=True)
         if favorite is not None:
+            wait_for_announcement()
             self.speaker.play_favorite_item(favorite)
             return HandlerResult.handled(f"Włączam {favorite['title']}",
                                          station=favorite['title'], source='favorite')
-        station = self.tunein.find_station(name)
+        station = self._find_station(name)
+        wait_for_announcement()
         self.speaker.play_tunein(station['id'], station['title'])
         return HandlerResult.handled(f"Włączam {station['title']}", station=station['title'],
                                      station_id=station['id'], source='tunein')
+
+    def _find_station(self, name: str, tunein: TuneInClient | None = None) -> dict:
+        """TuneIn search, cached per compacted name for ``STATION_CACHE_TTL``. Misses are not cached."""
+        key = compact(name)
+        started = self._clock()
+        entry = self._stations.get(key)
+        cached = entry is not None and started - entry[0] < STATION_CACHE_TTL
+        station = None
+        try:
+            if cached:
+                station = entry[1]
+            else:
+                station = (tunein or self.tunein).find_station(name)
+                self._stations[key] = (self._clock(), dict(station))
+        finally:
+            LOG.info('sonos_step session=%s step=tunein_search cached=%d status=%s '
+                     'station_id=%s duration_ms=%d', LOG_SESSION.get() or '-', cached,
+                     'ok' if station else 'error', station['id'] if station else '-',
+                     round(max(0.0, self._clock() - started) * 1000))
+        return dict(station)
 
     def _play_random_radio(self) -> HandlerResult:
         """Random pick from configured stations plus radio favorites, not the current one."""
@@ -329,6 +387,7 @@ class SonosHandler(CommandHandler):
     def _play_default(self, source_label: str = '') -> HandlerResult:
         """Bare music command: play the configured personal Sonos favorite."""
         if self.default_favorite:
+            wait_for_announcement()
             title = self.speaker.play_favorite(self.default_favorite)
             label = f' ({source_label})' if source_label else ''
             return HandlerResult.handled(f'Włączam {title}{label}', favorite=title)

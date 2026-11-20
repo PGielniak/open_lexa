@@ -1,4 +1,6 @@
+import logging
 import re
+import threading
 import urllib.error
 import urllib.request
 from types import SimpleNamespace as NS
@@ -7,9 +9,9 @@ import pytest
 
 from open_lexa import announce as announce_module
 from open_lexa.announce import (FAILED, NOT_UNDERSTOOD, Announcer, ClipCache, error_phrase,
-                                phrases_from, restore_mode, start_clip_server)
+                                order, phrases_from, restore_mode, start_clip_server)
 from open_lexa.handlers import Dispatcher
-from open_lexa.handlers.base import HandlerResult, MCPServer, MCPTool
+from open_lexa.handlers.base import HandlerResult, MCPServer, MCPTool, wait_for_announcement
 from open_lexa.handlers.sonos import sonos as sonos_module
 from open_lexa.handlers.sonos.sonos import SonosSpeaker
 from open_lexa.store import DirStore
@@ -43,9 +45,9 @@ def _call(name='play_spotify', arguments='{}'):
     return NS(function=NS(name=name, arguments=arguments))
 
 
-def _setup(result=None):
+def _setup(result=None, server=Server):
     events = []
-    dispatcher = Dispatcher([Server(events, result)])
+    dispatcher = Dispatcher([server(events, result)])
     dispatcher.apply_config({'test': {'enabled': True}})
 
     def announce(key, session=None, **kwargs):
@@ -80,6 +82,87 @@ def test_tool_failure_is_announced_after_the_confirmation(result, error):
                    announce=announce)['status'] == result.status
     assert events == [('announce', 'play_spotify'), ('dispatch', 'play_spotify'),
                       ('announce', FAILED, error)]
+
+
+class StopServer(Server):
+    tools = (MCPTool('stop', 'Zatrzymaj muzykę.'),)
+
+
+def test_stop_runs_before_its_confirmation(caplog):
+    caplog.set_level(logging.INFO)
+    events, dispatcher, announce = _setup(server=StopServer)
+    result = process('stop', _llm([_call('stop')]), dispatcher, announce=announce,
+                     session='abc', receive_started=0.0)
+    assert result['status'] == 'handled'
+    assert events == [('dispatch', 'stop'), ('announce', 'stop')]
+    assert 'announce_wait session=abc tool=stop order=after duration_ms=0' in caplog.text
+    assert 'request_tool_total session=abc tool=stop status=handled' in caplog.text
+
+
+def test_failed_stop_only_announces_the_failure():
+    events, dispatcher, announce = _setup(HandlerResult.failed('UPnP 701'), server=StopServer)
+    assert process('stop', _llm([_call('stop')]), dispatcher,
+                   announce=announce)['status'] == 'failed'
+    assert events == [('dispatch', 'stop'), ('announce', FAILED, 'UPnP 701')]
+
+
+class OverlapServer(Server):
+    """Like the Sonos handler: looks the item up, then waits for the clip to end."""
+    overlaps_announcement = True
+
+    def __init__(self, events, result=None):
+        super().__init__(events, result)
+        self.looked_up = threading.Event()
+
+    def handle(self, request):
+        self.events.append(('lookup', request.tool))
+        self.looked_up.set()
+        if self.result.status != 'handled':
+            return self.result  # e.g. station not found: no playback to wait for
+        wait_for_announcement()
+        self.events.append(('dispatch', request.tool))
+        return self.result
+
+
+def _overlap_setup(result=None):
+    events, dispatcher, _ = _setup(result, server=OverlapServer)
+    server = dispatcher.routes['play_spotify']
+
+    def announce(key, session=None, **kwargs):
+        if key != FAILED:  # the confirmation is still playing when the lookup runs
+            assert server.looked_up.wait(5)
+        events.append(('announce', key, *kwargs.values()))
+    return events, dispatcher, announce
+
+
+def test_lookup_overlaps_the_clip_and_playback_waits_for_its_end(caplog):
+    caplog.set_level(logging.INFO)
+    events, dispatcher, announce = _overlap_setup()
+    result = process('włącz spotify', _llm([_call()]), dispatcher, announce=announce,
+                     session='abc', receive_started=0.0)
+    assert result['status'] == 'handled'
+    assert events == [('lookup', 'play_spotify'), ('announce', 'play_spotify'),
+                      ('dispatch', 'play_spotify')]
+    assert 'announce_wait session=abc tool=play_spotify order=overlap' in caplog.text
+    assert 'request_tool_total session=abc tool=play_spotify status=handled' in caplog.text
+
+
+def test_overlapping_tool_failure_is_announced_after_the_confirmation():
+    events, dispatcher, announce = _overlap_setup(HandlerResult.failed('no such station'))
+    assert process('włącz', _llm([_call()]), dispatcher,
+                   announce=announce)['status'] == 'failed'
+    assert events == [('lookup', 'play_spotify'), ('announce', 'play_spotify'),
+                      ('announce', FAILED, 'no such station')]
+
+
+def test_overlapping_tool_runs_when_the_announcer_breaks():
+    events, dispatcher, _ = _setup(server=OverlapServer)
+
+    def broken(key, session=None, **kwargs):
+        raise RuntimeError('speaker gone')
+    assert process('włącz', _llm([_call()]), dispatcher, announce=broken)['status'] == 'handled'
+    assert process('włącz', _llm([_call()]), dispatcher, announce=None)['status'] == 'handled'
+    assert events == [('lookup', 'play_spotify'), ('dispatch', 'play_spotify')] * 2
 
 
 def test_error_phrase_placeholder():
@@ -203,8 +286,12 @@ def test_announcer_swallows_tts_failure_and_backs_off(tmp_path, monkeypatch):
 
 def test_restore_mode_and_phrases():
     assert restore_mode('play_radio') == 'none'
-    assert restore_mode('pause') == restore_mode('stop') == 'paused'
+    assert restore_mode('pause') == restore_mode('stop') == 'park'
     assert restore_mode('volume_up') == restore_mode(NOT_UNDERSTOOD) == 'full'
+    assert order('stop') == order('volume_set') == order('next_track') == 'after'
+    assert order('play_radio', overlaps=True) == 'overlap'
+    assert order('play_radio') == order('resume') == order('queue_spotify') == 'before'
+    assert order('custom_tool', overlaps=True) == 'before'
     phrases = phrases_from({'stop': '  Stop,   już.  ', 'resume': None})
     assert phrases['stop'] == 'Stop, już.'
     assert phrases['resume'] == ''
@@ -243,10 +330,23 @@ def test_clip_server_serves_cached_clips_only():
 # --- Sonos playback ----------------------------------------------------------------
 
 class Coordinator:
-    def __init__(self, states):
+    def __init__(self, states, uri='', meta='', track=None):
         self.states = list(states)
         self.calls = []
-        self.avTransport = NS(SetAVTransportURI=self.set_uri)
+        self.uri, self.meta, self.track = uri, meta, track or {}
+        self.timeouts = []
+        self.avTransport = NS(SetAVTransportURI=self.set_uri, GetMediaInfo=lambda args: {
+            'CurrentURI': self.uri, 'CurrentURIMetaData': self.meta})
+
+    def get_current_track_info(self):
+        return dict(self.track)
+
+    def play_from_queue(self, index, start=True):
+        self.uri = 'x-rincon-queue:RINCON_1#0'
+        self.calls.append(('play_from_queue', index, start))
+
+    def seek(self, position):
+        self.calls.append(('seek', position))
 
     def get_current_transport_info(self):
         state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
@@ -256,9 +356,12 @@ class Coordinator:
         args = dict(args)
         title = re.search(r'<dc:title>(.*?)</dc:title>', args['CurrentURIMetaData']).group(1)
         self.calls.append(('play_uri', args['CurrentURI'], title))
+        self.uri = args['CurrentURI']
         self.timeouts = [timeout]
 
     def play(self, timeout=None):
+        if timeout is None:  # resume; _play_uri passes the stream-start timeout
+            self.calls.append(('play',))
         self.timeouts.append(timeout)
 
     def pause(self):
@@ -290,6 +393,7 @@ def _speaker(monkeypatch, coordinator, *, transport='PLAYING', uri='x-rincon-que
 
     import soco.snapshot
     monkeypatch.setattr(soco.snapshot, 'Snapshot', Snapshot)
+    monkeypatch.setattr(sonos_module, '_PARKED', {})
     monkeypatch.setattr(sonos_module, 'CLIP_POLL_SECONDS', 0)
     monkeypatch.setattr(SonosSpeaker, 'coordinator', property(lambda self: coordinator))
     return SonosSpeaker('10.0.0.5'), snapshots
@@ -347,6 +451,67 @@ def test_play_clip_gives_up_after_max_seconds(monkeypatch):
     speaker, _ = _speaker(monkeypatch, coordinator)
     assert speaker.play_clip('http://h/c.mp3', 'x', after='full', max_seconds=0.05) is True
     assert coordinator.calls[-1] == ('restore', 'PLAYING')
+
+
+CLIP = 'http://h:8081/clips/' + 'a' * 24 + '.mp3'
+CLIP2 = 'http://h:8081/clips/' + 'b' * 24 + '.mp3'
+RADIO = 'x-sonosapi-stream:s1217?sid=254&flags=8224&sn=0'
+RADIO_META = '<DIDL-Lite><dc:title>RMF FM</dc:title></DIDL-Lite>'
+
+
+def test_stop_clip_is_parked_and_resume_restarts_the_radio(monkeypatch):
+    coordinator = Coordinator(['STOPPED', 'PLAYING', 'STOPPED', 'PLAYING', 'STOPPED'],
+                              uri=RADIO, meta=RADIO_META)
+    speaker, snapshots = _speaker(monkeypatch, coordinator)
+    assert speaker.play_clip(CLIP, 'Zatrzymuję.', after='park') is True
+    assert snapshots == []  # no full snapshot and no slow restore of the stream
+    assert coordinator.calls == [('play_uri', CLIP, 'Zatrzymuję.')]
+    # A second stop keeps the radio remembered, not the first clip.
+    assert speaker.play_clip(CLIP2, 'Zatrzymuję.', after='park') is True
+    # The handler resumes through its own SonosSpeaker for the same IP.
+    assert SonosSpeaker('10.0.0.5').play() is True
+    assert coordinator.calls[-1] == ('play_uri', RADIO, 'RMF FM')
+    assert coordinator.timeouts == [20.0, 20.0]
+    assert sonos_module._PARKED == {}
+
+
+def test_pause_clip_puts_the_queue_back_without_a_snapshot(monkeypatch):
+    coordinator = Coordinator(['PLAYING', 'STOPPED'], uri='x-rincon-queue:RINCON_1#0',
+                              track={'playlist_position': '3', 'position': '0:01:02'})
+    speaker, snapshots = _speaker(monkeypatch, coordinator)
+    assert speaker.play_clip(CLIP, 'Pauza.', after='park') is True
+    assert snapshots == [] and sonos_module._PARKED == {}
+    # Right after the clip, not on resume: the app button and next/previous work.
+    assert coordinator.calls == [('play_uri', CLIP, 'Pauza.'), ('play_from_queue', 2, False),
+                                 ('seek', '0:01:02')]
+    assert coordinator.uri == 'x-rincon-queue:RINCON_1#0'  # not left on the clip
+    coordinator.next = lambda: coordinator.calls.append(('next',))
+    speaker.next()
+    assert coordinator.calls[-1] == ('next',)
+    assert speaker.play() is True
+    assert coordinator.calls[-1] == ('play',)
+
+
+def test_resume_without_a_remembered_source_does_not_replay_the_clip(monkeypatch):
+    coordinator = Coordinator(['STOPPED'], uri=CLIP)  # e.g. after a receiver restart
+    speaker, _ = _speaker(monkeypatch, coordinator)
+    assert speaker.play() is False
+    assert coordinator.calls == []
+    # Something else played since the stop: resume it as before.
+    sonos_module._PARKED['10.0.0.5'] = {'uri': RADIO, 'meta': RADIO_META}
+    coordinator.uri = 'x-rincon-queue:RINCON_1#0'
+    assert speaker.play() is True
+    assert coordinator.calls == [('play',)] and sonos_module._PARKED == {}
+
+
+@pytest.mark.parametrize('uri', ['x-sonos-vli:RINCON_1:2,spotify:abc',
+                                 'x-sonos-htastream:RINCON_1:spdif',
+                                 'x-rincon-queue:RINCON_1#7'])
+def test_parked_clip_is_skipped_for_sources_it_would_end(monkeypatch, uri):
+    coordinator = Coordinator(['PAUSED_PLAYBACK'], uri=uri)  # stopped already, still lost
+    speaker, _ = _speaker(monkeypatch, coordinator)
+    assert speaker.play_clip(CLIP, 'Pauza.', after='park') is False
+    assert coordinator.calls == [] and sonos_module._PARKED == {}
 
 
 def test_pause_and_stop_ignore_an_already_stopped_speaker(monkeypatch):

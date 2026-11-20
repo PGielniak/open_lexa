@@ -25,7 +25,8 @@ from typing import Any, Mapping
 
 from jsonschema import Draft202012Validator
 
-from .announce import FAILED, NOT_UNDERSTOOD
+from .announce import FAILED, NOT_UNDERSTOOD, order as announce_order
+from .handlers.base import ANNOUNCEMENT, AnnouncementGate
 from .metrics import endpoint_host, record_usage
 from .numbers import find_integers
 
@@ -106,6 +107,55 @@ def _announce(announce, key, session, error=None):
             announce(key, session=session, error=error)
     except Exception:
         LOG.warning('announce_error session=%s key=%s', session or '-', key, exc_info=True)
+
+
+def _dispatch_announced(announce, dispatcher, decision, *, text, session, stem):
+    """Run the tool with its confirmation clip; returns ``(execution, finished, mode)``.
+
+    The clip must not hold up the action (see :func:`announce.order`):
+
+    * ``after``: the tool runs first; :func:`process` plays the clip only when
+      it was handled (a failed stop says only FAILED).
+    * ``overlap``: the clip plays on a thread while the handler resolves the
+      station/favorite/Spotify item; the handler waits on the gate (opened when
+      the clip has ended) before it changes playback, so the clip is never cut
+      and the stream start does not race the clip.
+    * ``before``: clip, then tool, as before.
+
+    ``finished`` is the monotonic time the dispatch completed. An overlapping clip
+    is always joined before returning, so it never overlaps a FAILED clip or
+    the next command.
+    """
+    name = decision.tool
+    handler = (getattr(dispatcher, 'routes', None) or {}).get(name)
+    mode = announce_order(name, overlaps=bool(getattr(handler, 'overlaps_announcement', False)))
+    waited = 0.0
+    thread = None
+    if mode == 'before':
+        started = time.monotonic()
+        _announce(announce, name, session)
+        waited = time.monotonic() - started
+    gate = AnnouncementGate()
+    if mode == 'overlap' and announce is not None:
+        def play():
+            try:
+                _announce(announce, name, session)
+            finally:
+                gate.done.set()
+        thread = threading.Thread(target=play, name='announce', daemon=True)
+        thread.start()
+    token = ANNOUNCEMENT.set(gate if thread is not None else None)
+    try:
+        execution = dispatcher.dispatch(decision, text=text, session=session, stem=stem)
+    finally:
+        finished = time.monotonic()
+        ANNOUNCEMENT.reset(token)
+        if thread is not None:
+            thread.join()
+            waited = gate.waited
+    LOG.info('announce_wait session=%s tool=%s order=%s duration_ms=%d',
+             session or '-', name, mode, round(waited * 1000))
+    return execution, finished, mode
 
 
 def _stat(llm, key, value=None, increment=0):
@@ -428,7 +478,8 @@ def process(text, llm, dispatcher, *, session=None, stem=None, announce=None,
     """Decide on at most one MCP tool call and run it. Never falls back to regex.
 
     ``announce(key, session=...)`` is called with the tool name after the call
-    was validated and before it runs, with ``'not_understood'`` when no tool was
+    was validated (before, while or after it runs, see
+    :func:`_dispatch_announced`), with ``'not_understood'`` when no tool was
     chosen, and with ``'failed'`` (plus ``error=``) when the decision, the tool
     call validation or the tool itself failed or was skipped.
 
@@ -482,9 +533,8 @@ def process(text, llm, dispatcher, *, session=None, stem=None, announce=None,
             raise ValueError('tool arguments must be an object')
         Draft202012Validator.check_schema(dict(by_name[name].input_schema))
         Draft202012Validator(dict(by_name[name].input_schema)).validate(arguments)
-        _announce(announce, name, session)
-        execution = dispatcher.dispatch(decision, text=text, session=session, stem=stem)
-        tool_finished = time.monotonic()
+        execution, tool_finished, mode = _dispatch_announced(
+            announce, dispatcher, decision, text=text, session=session, stem=stem)
         if execution is None:
             raise ValueError(f'MCP tool {name!r} is no longer available')
         if receive_started is not None:
@@ -494,6 +544,8 @@ def process(text, llm, dispatcher, *, session=None, stem=None, announce=None,
         if execution['status'] != 'handled':
             _announce(announce, FAILED, session,
                       error=execution.get('error') or f"tool {name} {execution['status']}")
+        elif mode == 'after':
+            _announce(announce, name, session)
         return finish({'status': execution['status'], 'decision': meta,
                        'executions': [execution]})
     except Exception as exc:

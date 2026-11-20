@@ -96,9 +96,23 @@ przekierowuje odtwarzanie na konto TuneIn połączone w aplikacji Sonos.
 
 ## Komunikaty głosowe na Sonos
 
-Gdy LLM wybierze narzędzie, receiver najpierw odtwarza na głośniku krótką frazę
-(np. „Okej, uruchamiam Spotify.”), a dopiero potem wykonuje akcję MCP. Gdy LLM
-nie wybierze narzędzia, odtwarza „Sorry, nie zrozumiałam.”. Gdy STT, zapytanie do
+Gdy LLM wybierze narzędzie, receiver odtwarza na głośniku krótką frazę (np.
+„Okej, uruchamiam Spotify.”), tak by nie opóźniała samej akcji:
+
+- `stop`, `pause`, głośność, następny/poprzedni utwór: najpierw akcja, potem
+  fraza (dla nieudanej akcji tylko fraza `failed`). Po `stop`/`pause` kolejka
+  (Spotify, playlisty) wraca od razu po frazie do utworu i pozycji. Strumień
+  radia nie jest przywracany (to trwa kilka sekund): klip zostaje na głośniku,
+  a stację uruchamia od nowa dopiero głosowe „wznów” — przycisk play w
+  aplikacji lub na głośniku odtworzyłby klip, a po restarcie receivera „wznów”
+  nie ma czego wznowić. Spotify Connect, AirPlay i TV nie dostają frazy, bo
+  klip zakończyłby ich sesję.
+- `play_music`, `play_spotify`, `play_radio`, …: fraza gra, a w tym czasie
+  handler Sonos wyszukuje stację/ulubione/Spotify; nowe odtwarzanie startuje
+  dopiero po końcu frazy.
+- pozostałe narzędzia (`resume`, `queue_spotify`, zdalne MCP): fraza, potem akcja.
+
+Gdy LLM nie wybierze narzędzia, odtwarza „Sorry, nie zrozumiałam.”. Gdy STT, zapytanie do
 LLM, walidacja wywołania albo samo narzędzie się nie powiedzie (status `failed`
 lub `skipped`), odtwarza frazę `failed` — domyślnie „Przepraszam, coś poszło
 nie tak, spróbuj ponownie.”. Fraza może zawierać `{error}`, np. „Przepraszam,
