@@ -12,7 +12,7 @@ resources:
 images:
   - name: open-lexa
     newName: ghcr.io/pgielniak/open-lexa
-    newTag: sonos-timeout-20261120
-    # Built by Tekton PipelineRun open-lexa-receiver-build-zglsl.
+    newTag: decisions-20261120
+    # Built by Tekton PipelineRun open-lexa-receiver-build-nll8x.
     # Pinning the digest keeps rollouts reproducible even if the tag moves.
-    digest: sha256:21184d656f65a71ccff97cfdd92a9acf9350992cb0772f7ccec77f44688b28cc
+    digest: sha256:ba3d1a5c0655adc18ac1f50d26c57d2255f03bee26b497243976190ed60bcb59
