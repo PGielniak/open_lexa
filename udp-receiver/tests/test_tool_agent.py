@@ -1,6 +1,8 @@
 import json
 from types import SimpleNamespace as NS
 
+import pytest
+
 from open_lexa.handlers import Dispatcher
 from open_lexa.handlers.base import MCPServer, MCPTool, HandlerResult, RemoteMCPServer
 from open_lexa.tool_agent import process
@@ -38,6 +40,52 @@ def test_tool_selection_and_schema_validation():
     for name, arguments in [('play', '{"level":"bad"}'), ('unknown', '{}'), ('play', 'bad')]:
         assert process('włącz', llm(name, arguments), dispatcher)['status'] == 'failed'
     assert server.calls == [{'level': 5}]
+
+
+@pytest.mark.parametrize('status', ['handled', 'failed', 'skipped'])
+def test_request_timing_stops_at_tool_return(monkeypatch, caplog, status):
+    import logging
+    from open_lexa import tool_agent
+
+    clock = NS(now=100.0)
+    monkeypatch.setattr(tool_agent.time, 'monotonic', lambda: clock.now)
+    server = Server()
+
+    def handle(request):
+        clock.now += 3  # MCP tool execution
+        return HandlerResult(status=status)
+
+    server.handle = handle
+    dispatcher = Dispatcher([server])
+    dispatcher.apply_config({'test': {'enabled': True}})
+
+    def announce(*args, **kwargs):
+        clock.now += 2  # Included before dispatch, excluded after a failed tool
+
+    caplog.set_level(logging.INFO)
+    result = process('test', llm(), dispatcher, session='abc', announce=announce,
+                     receive_started=90.0)  # Includes receive + queue + STT time
+    assert result['status'] == status
+    timings = [r.getMessage() for r in caplog.records
+               if r.getMessage().startswith('request_tool_total ')]
+    assert timings == [f'request_tool_total session=abc tool=play status={status} duration_ms=15000']
+
+
+@pytest.mark.parametrize('case', ['missing_timestamp', 'empty', 'no_tool', 'invalid', 'unavailable'])
+def test_request_timing_requires_receive_timestamp_and_completed_dispatch(caplog, case):
+    import logging
+
+    dispatcher = Dispatcher([Server()])
+    dispatcher.apply_config({'test': {'enabled': True}})
+    model = llm(name='unknown' if case == 'invalid' else 'play')
+    if case == 'no_tool':
+        model.client.chat.completions.create = lambda **_: NS(
+            choices=[NS(message=NS(tool_calls=[], content=''))])
+    caplog.set_level(logging.INFO)
+    process('' if case == 'empty' else 'test',
+            None if case == 'unavailable' else model, dispatcher,
+            receive_started=None if case == 'missing_timestamp' else 0.0)
+    assert not any(r.getMessage().startswith('request_tool_total ') for r in caplog.records)
 
 
 def test_remote_mcp_protocol_discovery_and_call():

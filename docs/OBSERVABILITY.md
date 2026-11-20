@@ -35,6 +35,29 @@ Tempo panel displays traces from the instrumented receiver image;
 there are no stage-latency histograms or p50/p95 panels yet. This component does
 not modify application deployments or require an image rebuild.
 
+### End-to-end request timings
+
+The dashboard also shows average, minimum and maximum **UDP → MCP** latency:
+a summary for the last 24 hours and a seven-day chart with one sample per day.
+Each chart point aggregates the preceding 24 hours (not browser-local calendar
+days), attributed to the time the tool finishes. Loki aggregates individual
+request samples across receivers, so the average is request-weighted and the
+minimum/maximum are observed values, not histogram estimates.
+
+The receiver logs `request_tool_total session=… tool=… status=… duration_ms=…`
+using a monotonic clock, from the first accepted UDP packet until the MCP dispatch
+returns. This includes UDP assembly/retries, queue wait, STT, tool discovery, LLM,
+any pre-tool announcement and the tool call. It excludes archiving, post-tool
+error announcements, recording on the ESP32 and transport before the first packet.
+Completed dispatches of all statuses are included; empty transcripts, no-tool
+decisions, pre-dispatch failures, dropped recordings and missing receive timestamps
+produce no timing sample. Days without samples remain empty rather than zero.
+
+**Roll out the updated receiver image as well as the dashboard** to collect these
+timings. No Prometheus scrape configuration or OTLP tracing is required; the panels
+use the existing Loki log pipeline. Earlier requests cannot be backfilled from
+the existing worker-only `processing_total` records.
+
 Log records generated inside an active span include `trace_id` and `span_id`.
 Receiver logs also include the chosen `transcript`, MCP `mcp_call` with tool
 name and arguments, and `mcp_result` with status and execution time. Each line

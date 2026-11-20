@@ -30,6 +30,13 @@ def test_trace_crosses_receiver_queue_and_stt_threads(monkeypatch, caplog):
     tracer = provider.get_tracer('test')
     monkeypatch.setattr(server, 'tracer', tracer)
     monkeypatch.setattr(stt, 'TRACER', tracer)
+    receive_starts = []
+
+    def process_tools(*args, **kwargs):
+        receive_starts.append(kwargs['receive_started'])
+        return {'status': 'no_tool', 'executions': []}
+
+    monkeypatch.setattr(server, 'process_tools', process_tools)
     jobs = queue.Queue()
     backend = stt.DualTranscriber(Backend(), Backend())
     state = server.HealthState('dual')
@@ -42,6 +49,7 @@ def test_trace_crosses_receiver_queue_and_stt_threads(monkeypatch, caplog):
     jobs.put(None)
     thread.join(timeout=5)
     assert not thread.is_alive()
+    assert receive_starts == [rec.receive_started]
     spans = {span.name: span for span in exporter.get_finished_spans()}
     assert {'utterance', 'receive_audio', 'receiver_queue_wait', 'stt', 'stt.local', 'stt.cloud', 'llm'} <= spans.keys()
     assert spans['stt.local'].parent.span_id == spans['stt'].context.span_id

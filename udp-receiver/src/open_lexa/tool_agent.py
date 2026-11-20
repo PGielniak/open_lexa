@@ -30,13 +30,18 @@ def _announce(announce, key, session, error=None):
         LOG.warning('announce_error session=%s key=%s', session or '-', key, exc_info=True)
 
 
-def process(text, llm, dispatcher, *, session=None, stem=None, announce=None):
+def process(text, llm, dispatcher, *, session=None, stem=None, announce=None,
+            receive_started=None):
     """Make one bounded tool-calling request. Never fall back to regex or NLU.
 
     ``announce(key, session=...)`` is called with the tool name after the call
     was validated and before it runs, with ``'not_understood'`` when the LLM
     chose no tool, and with ``'failed'`` (plus ``error=``) when the LLM request,
     the tool call validation or the tool itself failed or was skipped.
+
+    ``receive_started`` is the monotonic time of the first accepted UDP packet.
+    Log end-to-end latency only when a tool dispatch completes, before any
+    failure announcement. Missing receive timestamps are not approximated.
     """
     if not text or not text.strip():
         LOG.info('agent_result session=%s status=empty', session or '-')
@@ -90,8 +95,13 @@ def process(text, llm, dispatcher, *, session=None, stem=None, announce=None):
         decision = SimpleNamespace(tool=name, command=name, arguments=arguments, source='llm')
         _announce(announce, name, session)
         execution = dispatcher.dispatch(decision, text=text, session=session, stem=stem)
+        tool_finished = time.monotonic()
         if execution is None:
             raise ValueError(f'MCP tool {name!r} is no longer available')
+        if receive_started is not None:
+            LOG.info('request_tool_total session=%s tool=%s status=%s duration_ms=%d',
+                     session or '-', name, execution['status'],
+                     round(max(0, tool_finished - receive_started) * 1000))
         if execution['status'] != 'handled':
             _announce(announce, FAILED, session,
                       error=execution.get('error') or f"tool {name} {execution['status']}")

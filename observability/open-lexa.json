@@ -4,7 +4,7 @@
   "description": "Stan workloadów, zasoby, logi i trace’y Open Lexa.",
   "tags": ["open-lexa"],
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "timezone": "browser",
   "refresh": "30s",
   "time": {"from": "now-1h", "to": "now"},
@@ -12,7 +12,7 @@
     {
       "id": 1, "title": "Stan instrumentacji", "type": "text",
       "gridPos": {"h": 4, "w": 24, "x": 0, "y": 0},
-      "options": {"mode": "markdown", "content": "**Tracing jest włączony** dla receivera i Whisper API. Trace obejmuje czas od pierwszego pakietu na receiverze; nie obejmuje nagrywania na ESP32. Metryki czasów etapów i p50/p95 nie są jeszcze zbierane.\n\n[Otwórz Explore: Tempo](/explore?left=%7B%22datasource%22:%22tempo%22%7D)"}
+      "options": {"mode": "markdown", "content": "**Tracing jest włączony** dla receivera i Whisper API. Trace obejmuje czas od pierwszego pakietu na receiverze; nie obejmuje nagrywania na ESP32. Czas od pierwszego pakietu UDP do zakończenia wywołania MCP jest agregowany z logów: średnia, minimum i maksimum. Metryki p50/p95 nie są jeszcze zbierane.\n\n[Otwórz Explore: Tempo](/explore?left=%7B%22datasource%22:%22tempo%22%7D)"}
     },
     {
       "id": 2, "title": "Dostępne repliki", "type": "stat",
@@ -98,17 +98,45 @@
     {
       "id": 7, "title": "Trace’y receivera", "type": "table",
       "description": "Wybierz trace, aby zobaczyć jego spany w Tempo. Puste wyniki mogą oznaczać brak nowych nagrań.",
-      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 33},
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 49},
       "datasource": {"type": "tempo", "uid": "tempo"},
       "targets": [{"refId": "A", "queryType": "traceql", "tableType": "traces", "query": "{ resource.service.name = \"open-lexa-receiver\" }", "limit": 50}]
     },
     {
       "id": 8, "title": "Logi Open Lexa", "type": "logs",
       "description": "Logi mogą zawierać transkrypcje i dane wrażliwe. Rekordy w aktywnym spanie zawierają trace_id.",
-      "gridPos": {"h": 12, "w": 24, "x": 0, "y": 41},
+      "gridPos": {"h": 12, "w": 24, "x": 0, "y": 57},
       "datasource": {"type": "loki", "uid": "loki"},
       "targets": [{"refId": "A", "expr": "{namespace=\"open-lexa\"}", "queryType": "range"}],
       "options": {"showTime": true, "showLabels": true, "showCommonLabels": false, "wrapLogMessage": true, "sortOrder": "Descending"}
+    },
+    {
+      "id": 13, "title": "UDP → MCP: średnia, minimum i maksimum (24 h)", "type": "stat",
+      "description": "Czas od pierwszego zaakceptowanego pakietu UDP do powrotu wywołania MCP: odbiór, kolejka, STT, LLM, zapowiedź przed narzędziem i samo narzędzie. Obejmuje zakończone wywołania niezależnie od statusu; pomija prośby bez wywołania narzędzia. Bez archiwizacji i zapowiedzi błędu po wywołaniu. Brak próbek oznacza brak danych, nie zero.",
+      "gridPos": {"h": 5, "w": 24, "x": 0, "y": 33},
+      "datasource": {"type": "loki", "uid": "loki"},
+      "targets": [
+        {"refId": "A", "expr": "avg_over_time({namespace=\"open-lexa\"} |= \" request_tool_total \" | logfmt | unwrap duration_ms | __error__=\"\" [24h]) by ()", "legendFormat": "Średnia", "queryType": "instant"},
+        {"refId": "B", "expr": "min_over_time({namespace=\"open-lexa\"} |= \" request_tool_total \" | logfmt | unwrap duration_ms | __error__=\"\" [24h]) by ()", "legendFormat": "Minimum", "queryType": "instant"},
+        {"refId": "C", "expr": "max_over_time({namespace=\"open-lexa\"} |= \" request_tool_total \" | logfmt | unwrap duration_ms | __error__=\"\" [24h]) by ()", "legendFormat": "Maksimum", "queryType": "instant"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "ms", "decimals": 0, "min": 0}},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "values": false}, "orientation": "horizontal", "colorMode": "value", "graphMode": "none"}
+    },
+    {
+      "id": 14, "title": "UDP → MCP: czasy dobowe (7 dni)", "type": "timeseries",
+      "description": "Średnia ważona liczbą wywołań, minimum i maksimum ze wszystkich receiverów. Każdy punkt obejmuje poprzednie 24 h według czasu zakończenia MCP; krok 1 dzień (nie lokalne dni kalendarzowe). Obejmuje także nieudane wywołania. Dane pojawią się po wdrożeniu receivera z logiem request_tool_total.",
+      "gridPos": {"h": 11, "w": 24, "x": 0, "y": 38},
+      "datasource": {"type": "loki", "uid": "loki"},
+      "timeFrom": "7d",
+      "interval": "1d",
+      "targets": [
+        {"refId": "A", "expr": "avg_over_time({namespace=\"open-lexa\"} |= \" request_tool_total \" | logfmt | unwrap duration_ms | __error__=\"\" [24h]) by ()", "legendFormat": "Średnia", "queryType": "range", "step": "1d"},
+        {"refId": "B", "expr": "min_over_time({namespace=\"open-lexa\"} |= \" request_tool_total \" | logfmt | unwrap duration_ms | __error__=\"\" [24h]) by ()", "legendFormat": "Minimum", "queryType": "range", "step": "1d"},
+        {"refId": "C", "expr": "max_over_time({namespace=\"open-lexa\"} |= \" request_tool_total \" | logfmt | unwrap duration_ms | __error__=\"\" [24h]) by ()", "legendFormat": "Maksimum", "queryType": "range", "step": "1d"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "ms", "decimals": 0, "min": 0, "custom": {"drawStyle": "line", "showPoints": "always", "spanNulls": false}}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "showLegend": true}, "tooltip": {"mode": "multi", "sort": "desc"}}
     }
   ]
 }

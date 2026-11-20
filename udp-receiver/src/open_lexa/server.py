@@ -319,7 +319,8 @@ def worker(jobs: queue.Queue, transcriber: Transcriber | None, language: str,
                     with tracer.start_as_current_span('llm'):
                         agent_meta = process_tools(text, llm_client, dispatcher,
                                                    session=session, stem=stem,
-                                                   announce=announcer)
+                                                   announce=announcer,
+                                                   receive_started=recording.receive_started)
                 finally:
                     LOG.info('agent_total session=%s duration_ms=%d', session,
                              round((time.monotonic() - agent_started) * 1000))
