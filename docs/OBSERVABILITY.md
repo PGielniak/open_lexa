@@ -17,8 +17,42 @@ context crosses to `whisper.http`, `whisper.inference`,
 `whisper.select_model` and `whisper.transcribe`; the Hailo calls still run on
 their original single owner thread. The 32-bit session value is an attribute,
 not a globally unique trace ID. Incomplete, rejected and dropped recordings do
-not currently produce traces. Firmware capture, retransmissions, application
-metrics, and explicit archive spans are not yet instrumented.
+not currently produce traces. Firmware capture, retransmissions, stage-latency
+metrics and explicit archive spans are not yet instrumented.
+
+## Token usage metrics
+
+The receiver serves Prometheus metrics at `GET /metrics` on the health port
+(8080). The `open-lexa` ServiceMonitor in `udp-receiver/deploy` (label
+`release: monitoring`) makes kube-prometheus-stack scrape it every 30 s.
+
+- `open_lexa_llm_tokens_total{api, model, endpoint, location, type}` counts
+  tokens from the `usage` field of each response: `api="chat"` for Chat
+  Completions tool calling and argument extraction, `api="decisions"` for the
+  Decisions API (including shadow-mode requests) and `api="transcription"` for
+  token-billed STT (`gpt-*-transcribe`). Responses without `usage` add nothing. `type` is `input` or `output`; `endpoint` is the API
+  host and `location` is `local` for in-cluster, LAN, tailnet (`*.ts.net`,
+  100.64.0.0/10) or loopback hosts (hailo-llm, the local Whisper API),
+  otherwise `cloud`. Truncated and filtered
+  responses are counted because they are billed. These counters live in
+  process memory and reset on restart, which `increase()` handles.
+- `open_lexa_llm_tokens_period{period="day"|"month", type}` holds the cloud
+  tokens used so far today and this month. A small ledger
+  (`_metrics/llm_usage.json` on the archive share, 400 days of daily totals)
+  keeps these values across restarts. It is written by a background thread every
+  60 s and at shutdown, never from the request path. Day and month boundaries
+  use `OPEN_LEXA_USAGE_TZ` (default `UTC`; the ConfigMap sets
+  `Europe/Warsaw`). Up to 60 s of usage can be lost if the pod is killed
+  without a clean shutdown.
+
+Not counted: OpenAI TTS for announcements (the response has no usage), the
+admin's LLM connection test, and Whisper models billed by duration.
+
+Prometheus in this cluster keeps 3 days of data (about 600 MB/day on a
+10 GiB volume). Day and month totals on the dashboard therefore come from the
+persisted gauges. `increase(...[30d])` over the counters would under-report.
+To see monthly history on charts, raise
+`prometheus.prometheusSpec.retention` and the volume in the homelab stack.
 
 The `observability/` Kustomize component provisions the **Open Lexa — przegląd**
 Grafana dashboard through the cluster's dashboard sidecar:
@@ -32,8 +66,11 @@ errors and warnings section counts and lists ERROR/CRITICAL and WARNING lines
 from all Open Lexa containers. The level is matched in the log text itself,
 because Loki's `detected_level` stores Python ERROR lines as `unknown`. Its
 Tempo panel displays traces from the instrumented receiver image;
-stage latencies other than tool selection have no p50/p95 panels yet. This
-component does not modify application deployments or require an image rebuild.
+stage latencies other than tool selection have no p50/p95 panels yet. The token
+section shows today's and this month's cloud tokens, day-to-date and
+month-to-date curves, daily bars and tokens per API/model (see *Token usage
+metrics*); it stays empty until a receiver image with `/metrics` is deployed.
+This component does not modify application deployments.
 
 The **Wybór narzędzia: Chat Completions vs Decisions API** section compares the
 two ways of choosing an MCP tool (see [HANDLERS.md](HANDLERS.md)). All panels are

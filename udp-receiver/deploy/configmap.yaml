@@ -12,6 +12,8 @@ data:
   # Announcement clips for Sonos (Service open-lexa-clips); 0 disables them.
   # TTS uses OPENAI_API_KEY/OPENAI_BASE_URL (override: TTS_API_KEY/TTS_URL).
   OPEN_LEXA_CLIP_PORT: "8081"
+  # Day/month boundaries for open_lexa_llm_tokens_period.
+  OPEN_LEXA_USAGE_TZ: "Europe/Warsaw"
   # dual: every recording goes to the local Whisper API and cloud GPT
   # transcribe in parallel. The GPT text is stored as the automatically
   # corrected transcript and is preferred for command handling. Set

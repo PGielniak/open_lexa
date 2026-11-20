@@ -26,6 +26,7 @@ from typing import Any, Mapping
 from jsonschema import Draft202012Validator
 
 from .announce import FAILED, NOT_UNDERSTOOD
+from .metrics import endpoint_host, record_usage
 from .numbers import find_integers
 
 LOG = logging.getLogger('open_lexa.tool_agent')
@@ -243,6 +244,11 @@ def _integer(text: str, plan: ArgPlan) -> tuple[bool, int | None]:
 
 # --- deciders ----------------------------------------------------------------------
 
+def _record(api, model, llm, usage) -> None:
+    """Token metrics; called before any validation, since rejected answers are billed too."""
+    record_usage(api, model, endpoint_host(getattr(llm, 'settings', {}).get('url')), usage)
+
+
 def decide_chat(text, tools, llm, session=None) -> Decision:
     """Chat Completions tool calling over every tool."""
     params = {'model': llm.model, 'messages': [
@@ -255,6 +261,7 @@ def decide_chat(text, tools, llm, session=None) -> Decision:
     try:
         result = llm.client.chat.completions.create(**params)
         request_status = 'ok'
+        _record('chat', llm.model, llm, getattr(result, 'usage', None))
     finally:
         duration = round((time.monotonic() - started) * 1000)
         _stat(llm, 'latency_ms', duration)
@@ -288,6 +295,7 @@ def _extract(text, tool, pending, known, llm, session=None) -> dict:
             tools=[tool.to_openai()], parallel_tool_calls=False,
             tool_choice={'type': 'function', 'function': {'name': tool.name}})
         status = 'ok'
+        _record('chat', llm.model, llm, getattr(result, 'usage', None))
     finally:
         LOG.info('extract_request session=%s model=%s tool=%s args=%s status=%s duration_ms=%d',
                  session or '-', llm.model, tool.name, ','.join(pending), status,
@@ -316,6 +324,8 @@ def decide_decisions(text, tools, llm, session=None) -> Decision:
     try:
         response = llm.decide({'model': model, 'input': text, 'questions': plan.questions})
         status = 'ok'
+        _record('decisions', model, llm, (response or {}).get('usage')
+                if isinstance(response, Mapping) else getattr(response, 'usage', None))
     finally:
         decided_ms = round((time.monotonic() - started) * 1000)
         _stat(llm, 'decision_latency_ms', decided_ms)

@@ -26,6 +26,8 @@ metadata:
   name: open-lexa-health
   labels:
     app.kubernetes.io/name: open-lexa
+    # Selected by the ServiceMonitor that scrapes /metrics.
+    app.kubernetes.io/component: health
 spec:
   type: ClusterIP
   selector:

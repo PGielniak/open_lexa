@@ -24,6 +24,7 @@ from .audio import wav_bytes
 from .handlers import CONFIG_PATH as HANDLERS_CONFIG_PATH, Dispatcher, validate_config
 from .llm import MODES as LLM_MODES, LLMConfigError, create_llm, create_llm_from_file
 from .llm import SETTINGS_PATH as LLM_SETTINGS_PATH
+from .metrics import LEDGER as USAGE_LEDGER, exposition as metrics_exposition
 from .protocol import CHUNK, HEADER, RATE, Receiver, Recording, parse_token
 from .settings import SettingsWatcher
 from .stt import (BACKENDS, ConfigError, Transcriber, create_transcriber, format_errors,
@@ -69,11 +70,19 @@ class HealthState:
 
 
 def start_health_server(port: int, state: HealthState) -> ThreadingHTTPServer:
-    """Serve /healthz (process alive) and /readyz (STT backend initialised)."""
+    """Serve /healthz (process alive), /readyz (STT backend initialised) and /metrics."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             path = self.path.split('?', 1)[0]
+            if path == '/metrics':
+                body, content_type = metrics_exposition()
+                self.send_response(200)
+                self.send_header('Content-Type', content_type)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if path not in ('/healthz', '/readyz'):
                 self.send_error(404)
                 return
@@ -501,6 +510,9 @@ def main():
                  llm_client.model, llm_client.settings['url'])
     if save_dir:
         save_dir.mkdir(parents=True, exist_ok=True)
+    # Day/month token totals: persisted to the archive store when there is one.
+    USAGE_LEDGER.set_timezone(os.environ.get('OPEN_LEXA_USAGE_TZ', 'UTC'))
+    usage_store = create_store() if archive is not None else None
 
     jobs: queue.Queue = queue.Queue(maxsize=4)
     receiver = Receiver(token)
@@ -539,6 +551,8 @@ def main():
         thread.start()
         if settings is not None:
             settings.start()
+        if usage_store is not None:
+            USAGE_LEDGER.start(usage_store)
         if handlers_config is not None:
             handlers_config.start()
         if llm_config is not None:
@@ -583,6 +597,8 @@ def main():
                 handlers_config.stop()
             if llm_config is not None:
                 llm_config.stop()
+            if usage_store is not None:
+                USAGE_LEDGER.stop()
             if httpd is not None:
                 httpd.shutdown()
                 httpd.server_close()

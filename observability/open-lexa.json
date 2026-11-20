@@ -4,7 +4,7 @@
   "description": "Stan workloadów, zasoby, logi i trace’y Open Lexa.",
   "tags": ["open-lexa"],
   "schemaVersion": 39,
-  "version": 3,
+  "version": 4,
   "timezone": "browser",
   "refresh": "30s",
   "time": {"from": "now-1h", "to": "now"},
@@ -12,7 +12,7 @@
     {
       "id": 1, "title": "Stan instrumentacji", "type": "text",
       "gridPos": {"h": 4, "w": 24, "x": 0, "y": 0},
-      "options": {"mode": "markdown", "content": "**Tracing jest włączony** dla receivera i Whisper API. Trace obejmuje czas od pierwszego pakietu na receiverze; nie obejmuje nagrywania na ESP32. Czas od pierwszego pakietu UDP do zakończenia wywołania MCP jest agregowany z logów: średnia, minimum i maksimum. Sekcja „Wybór narzędzia” liczy czasy p50/p95 z logów receivera (Loki); pozostałe etapy nie mają jeszcze paneli p50/p95.\n\n[Otwórz Explore: Tempo](/explore?left=%7B%22datasource%22:%22tempo%22%7D)"}
+      "options": {"mode": "markdown", "content": "**Tracing jest włączony** dla receivera i Whisper API. Trace obejmuje czas od pierwszego pakietu na receiverze; nie obejmuje nagrywania na ESP32. Czas od pierwszego pakietu UDP do zakończenia wywołania MCP jest agregowany z logów: średnia, minimum i maksimum. Sekcja „Wybór narzędzia” liczy czasy p50/p95 z logów receivera (Loki); pozostałe etapy nie mają jeszcze paneli p50/p95. Receiver wystawia metryki tokenów chmurowych API (`open_lexa_llm_tokens_*`).\n\n[Otwórz Explore: Tempo](/explore?left=%7B%22datasource%22:%22tempo%22%7D)"}
     },
     {
       "id": 2, "title": "Dostępne repliki", "type": "stat",
@@ -56,9 +56,72 @@
       "fieldConfig": {"defaults": {"unit": "percent", "min": 0, "max": 100}}
     },
     {
+      "id": 25, "title": "Tokeny LLM dziś", "type": "stat",
+      "description": "Tokeny wysłane (input) i odebrane (output) przez chmurowe API (LLM tool calling i transkrypcja GPT) od północy w strefie OPEN_LEXA_USAGE_TZ. Licznik zapisywany w archiwum, przetrwa restart receivera i nie zależy od retencji Prometheusa.",
+      "gridPos": {"h": 5, "w": 6, "x": 0, "y": 17},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "expr": "max by (type) (open_lexa_llm_tokens_period{namespace=\"open-lexa\",period=\"day\"})", "legendFormat": "{{type}}", "instant": true}],
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "values": false}, "orientation": "horizontal", "colorMode": "value", "graphMode": "none"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "min": 0, "color": {"mode": "palette-classic"}}}
+    },
+    {
+      "id": 26, "title": "Tokeny LLM w tym miesiącu", "type": "stat",
+      "description": "Tokeny chmurowych API od początku bieżącego miesiąca (strefa OPEN_LEXA_USAGE_TZ). Zapisywane w archiwum; nie zależą od 3-dniowej retencji Prometheusa.",
+      "gridPos": {"h": 5, "w": 6, "x": 6, "y": 17},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "expr": "max by (type) (open_lexa_llm_tokens_period{namespace=\"open-lexa\",period=\"month\"})", "legendFormat": "{{type}}", "instant": true}],
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "values": false}, "orientation": "horizontal", "colorMode": "value", "graphMode": "none"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "min": 0, "color": {"mode": "palette-classic"}}}
+    },
+    {
+      "id": 27, "title": "Tokeny wg API i modelu (zakres czasu)", "type": "bargauge",
+      "description": "Suma tokenów chmurowych w wybranym zakresie, z liczników procesu. Zakres dłuższy niż retencja Prometheusa (3 dni) jest zaniżony.",
+      "gridPos": {"h": 5, "w": 12, "x": 12, "y": 17},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "expr": "sum by (api, model, type) (increase(open_lexa_llm_tokens_total{namespace=\"open-lexa\",location=\"cloud\"}[$__range]))", "legendFormat": "{{api}} · {{model}} · {{type}}", "instant": true}],
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "values": false}, "orientation": "horizontal", "displayMode": "basic", "showUnfilled": true},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "min": 0, "color": {"mode": "palette-classic"}}}
+    },
+    {
+      "id": 28, "title": "Dzienne zużycie tokenów (narastająco)", "type": "timeseries",
+      "description": "Tokeny od północy; wykres zeruje się o północy w strefie OPEN_LEXA_USAGE_TZ. Wartość tuż przed spadkiem to zużycie całego dnia.",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 22},
+      "timeFrom": "3d",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "expr": "max by (type) (open_lexa_llm_tokens_period{namespace=\"open-lexa\",period=\"day\"})", "legendFormat": "{{type}}"}],
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "min": 0, "custom": {"fillOpacity": 15, "lineInterpolation": "stepAfter"}}}
+    },
+    {
+      "id": 29, "title": "Miesięczne zużycie tokenów (narastająco)", "type": "timeseries",
+      "description": "Tokeny od początku miesiąca. Historia wykresu sięga tylko retencji Prometheusa (3 dni); bieżąca wartość jest zawsze pełna, bo pochodzi z licznika zapisanego w archiwum.",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 22},
+      "timeFrom": "31d",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "expr": "max by (type) (open_lexa_llm_tokens_period{namespace=\"open-lexa\",period=\"month\"})", "legendFormat": "{{type}}"}],
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "min": 0, "custom": {"fillOpacity": 15, "lineInterpolation": "stepAfter"}}}
+    },
+    {
+      "id": 30, "title": "Tokeny na dzień", "type": "timeseries",
+      "description": "Suma tokenów chmurowych w dobach (okna dobowe wg kroku zapytania, UTC). Pokazuje tyle dni, ile przechowuje Prometheus.",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 30},
+      "timeFrom": "7d", "interval": "1d", "maxDataPoints": 31,
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "expr": "sum by (type) (increase(open_lexa_llm_tokens_total{namespace=\"open-lexa\",location=\"cloud\"}[1d]))", "legendFormat": "{{type}}", "interval": "1d"}],
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "min": 0, "custom": {"drawStyle": "bars", "fillOpacity": 70, "barAlignment": 1, "stacking": {"mode": "normal", "group": "A"}}}}
+    },
+    {
+      "id": 31, "title": "Tokeny w czasie wg modelu", "type": "timeseries",
+      "description": "Tokeny chmurowe na przedział wykresu, rozbite na API (chat = LLM tool calling, transcription = GPT STT), model i kierunek.",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 30},
+      "interval": "5m",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "expr": "sum by (api, model, type) (increase(open_lexa_llm_tokens_total{namespace=\"open-lexa\",location=\"cloud\"}[$__interval]))", "legendFormat": "{{api}} · {{model}} · {{type}}"}],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "custom": {"drawStyle": "bars", "fillOpacity": 60, "stacking": {"mode": "normal", "group": "A"}}}}
+    },
+    {
       "id": 9, "title": "Błędy (zakres czasu)", "type": "stat",
       "description": "Linie ERROR/CRITICAL (Python), E (hailo-ollama) i nieobsłużone wyjątki whisper-api. Liczone z treści linii: detected_level w Loki oznacza błędy Pythona jako „unknown”.",
-      "gridPos": {"h": 6, "w": 4, "x": 0, "y": 17},
+      "gridPos": {"h": 6, "w": 4, "x": 0, "y": 38},
       "datasource": {"type": "loki", "uid": "loki"},
       "targets": [{"refId": "A", "expr": "sum(count_over_time({namespace=\"open-lexa\"} |~ `^\\S+ \\S+ (ERROR|CRITICAL) |^\\x1b\\[\\d+m E |^Exception occurred during processing` [$__range])) or vector(0)", "queryType": "instant"}],
       "fieldConfig": {"defaults": {"unit": "none", "decimals": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1}]}}},
@@ -67,7 +130,7 @@
     {
       "id": 10, "title": "Ostrzeżenia (zakres czasu)", "type": "stat",
       "description": "Linie WARNING (Python) i W (hailo-ollama).",
-      "gridPos": {"h": 6, "w": 4, "x": 4, "y": 17},
+      "gridPos": {"h": 6, "w": 4, "x": 4, "y": 38},
       "datasource": {"type": "loki", "uid": "loki"},
       "targets": [{"refId": "A", "expr": "sum(count_over_time({namespace=\"open-lexa\"} |~ `^\\S+ \\S+ WARNING |^\\x1b\\[\\d+m W ` [$__range])) or vector(0)", "queryType": "instant"}],
       "fieldConfig": {"defaults": {"unit": "none", "decimals": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}]}}},
@@ -75,7 +138,7 @@
     },
     {
       "id": 11, "title": "Błędy i ostrzeżenia w czasie", "type": "timeseries",
-      "gridPos": {"h": 6, "w": 16, "x": 8, "y": 17},
+      "gridPos": {"h": 6, "w": 16, "x": 8, "y": 38},
       "datasource": {"type": "loki", "uid": "loki"},
       "targets": [
         {"refId": "A", "expr": "sum by (container) (count_over_time({namespace=\"open-lexa\"} |~ `^\\S+ \\S+ (ERROR|CRITICAL) |^\\x1b\\[\\d+m E |^Exception occurred during processing` [$__auto]))", "legendFormat": "błędy · {{container}}", "queryType": "range"},
@@ -90,7 +153,7 @@
     {
       "id": 12, "title": "Logi błędów i ostrzeżeń", "type": "logs",
       "description": "Tylko pierwsza linia rekordu. Traceback i kontekst: panel „Logi Open Lexa” albo Explore; trace_id prowadzi do Tempo.",
-      "gridPos": {"h": 10, "w": 24, "x": 0, "y": 23},
+      "gridPos": {"h": 10, "w": 24, "x": 0, "y": 44},
       "datasource": {"type": "loki", "uid": "loki"},
       "targets": [{"refId": "A", "expr": "{namespace=\"open-lexa\"} |~ `^\\S+ \\S+ (ERROR|CRITICAL|WARNING) |^\\x1b\\[\\d+m [EW] |^Exception occurred during processing`", "queryType": "range"}],
       "options": {"showTime": true, "showLabels": true, "showCommonLabels": false, "wrapLogMessage": true, "sortOrder": "Descending"}
@@ -98,13 +161,13 @@
     {
       "id": 13, "title": "Wybór narzędzia: Chat Completions vs Decisions API", "type": "row",
       "collapsed": false,
-      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 33},
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 54},
       "panels": []
     },
     {
       "id": 14, "title": "Czas decyzji wg ścieżki (zakres)", "type": "bargauge",
       "description": "p50 i p95 czasu od wysłania transkrypcji do decyzji (log agent_decision). llm = Chat Completions ze wszystkimi narzędziami; decisions = jedno zapytanie Decisions API; decisions+extract = Decisions + krótkie Chat Completions dla argumentów tekstowych; llm_fallback = Chat po błędzie Decisions (bez czasu nieudanego zapytania).",
-      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 34},
+      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 55},
       "datasource": {"type": "loki", "uid": "loki"},
       "targets": [{"refId": "A", "expr": "quantile_over_time(0.5, {namespace=\"open-lexa\", container=\"receiver\"} |= \"agent_decision \" | regexp `source=(?P<source>\\S+) tool=\\S+ duration_ms=(?P<ms>\\d+)` | unwrap ms | __error__=\"\" [$__range]) by (source)", "queryType": "instant", "legendFormat": "p50 · {{source}}"}, {"refId": "B", "expr": "quantile_over_time(0.95, {namespace=\"open-lexa\", container=\"receiver\"} |= \"agent_decision \" | regexp `source=(?P<source>\\S+) tool=\\S+ duration_ms=(?P<ms>\\d+)` | unwrap ms | __error__=\"\" [$__range]) by (source)", "queryType": "instant", "legendFormat": "p95 · {{source}}"}],
       "fieldConfig": {"defaults": {"unit": "ms", "min": 0, "decimals": 0, "color": {"mode": "continuous-GrYlRd"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}}, "overrides": []},
@@ -113,7 +176,7 @@
     {
       "id": 15, "title": "Decyzje wg ścieżki", "type": "piechart",
       "description": "Liczba decyzji w zakresie czasu wg ścieżki. Udział decisions+extract pokazuje, jak często potrzebne jest drugie zapytanie.",
-      "gridPos": {"h": 7, "w": 6, "x": 12, "y": 34},
+      "gridPos": {"h": 7, "w": 6, "x": 12, "y": 55},
       "datasource": {"type": "loki", "uid": "loki"},
       "targets": [{"refId": "A", "expr": "sum by (source) (count_over_time({namespace=\"open-lexa\", container=\"receiver\"} |= \"agent_decision \" | regexp `source=(?P<source>\\S+) ` [$__range]))", "queryType": "instant", "legendFormat": "{{source}}"}],
       "fieldConfig": {"defaults": {"unit": "none", "decimals": 0}, "overrides": [{"matcher": {"id": "byName", "options": "decisions"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "green"}}]}, {"matcher": {"id": "byName", "options": "decisions+extract"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "purple"}}]}, {"matcher": {"id": "byName", "options": "llm"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "blue"}}]}, {"matcher": {"id": "byName", "options": "llm_fallback"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "orange"}}]}]},
@@ -122,7 +185,7 @@
     {
       "id": 16, "title": "Zgodność shadow", "type": "stat",
       "description": "Tryb shadow: odsetek nagrań, w których Decisions wybrało to samo narzędzie i te same argumenty co Chat Completions (decision_shadow agree_args=True).",
-      "gridPos": {"h": 7, "w": 3, "x": 18, "y": 34},
+      "gridPos": {"h": 7, "w": 3, "x": 18, "y": 55},
       "datasource": {"type": "loki", "uid": "loki"},
       "targets": [{"refId": "A", "expr": "100 * sum(count_over_time({namespace=\"open-lexa\", container=\"receiver\"} |= \"decision_shadow \" |= \"agree_args=True\" [$__range])) / sum(count_over_time({namespace=\"open-lexa\", container=\"receiver\"} |= \"decision_shadow \" |~ \"agree_args=(True|False)\" [$__range]))", "queryType": "instant"}],
       "fieldConfig": {"defaults": {"unit": "percent", "decimals": 1, "min": 0, "max": 100, "noValue": "brak shadow", "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "orange", "value": 85}, {"color": "green", "value": 95}]}}},
@@ -131,7 +194,7 @@
     {
       "id": 17, "title": "Powroty do Chat", "type": "stat",
       "description": "Nieudane zapytania Decisions API, po których odbiornik użył pełnego Chat Completions (decision_fallback) oraz nieudane decyzje shadow.",
-      "gridPos": {"h": 7, "w": 3, "x": 21, "y": 34},
+      "gridPos": {"h": 7, "w": 3, "x": 21, "y": 55},
       "datasource": {"type": "loki", "uid": "loki"},
       "targets": [{"refId": "A", "expr": "sum(count_over_time({namespace=\"open-lexa\", container=\"receiver\"} |~ \"decision_fallback |decision_shadow .*status=failed\" [$__range])) or vector(0)", "queryType": "instant"}],
       "fieldConfig": {"defaults": {"unit": "none", "decimals": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1}]}}},
@@ -140,7 +203,7 @@
     {
       "id": 18, "title": "Czas decyzji w czasie (p50 / p95)", "type": "timeseries",
       "description": "Log agent_decision, wg ścieżki.",
-      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 41},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 62},
       "datasource": {"type": "loki", "uid": "loki"},
       "targets": [{"refId": "A", "expr": "quantile_over_time(0.5, {namespace=\"open-lexa\", container=\"receiver\"} |= \"agent_decision \" | regexp `source=(?P<source>\\S+) tool=\\S+ duration_ms=(?P<ms>\\d+)` | unwrap ms | __error__=\"\" [$__auto]) by (source)", "queryType": "range", "legendFormat": "p50 · {{source}}"}, {"refId": "B", "expr": "quantile_over_time(0.95, {namespace=\"open-lexa\", container=\"receiver\"} |= \"agent_decision \" | regexp `source=(?P<source>\\S+) tool=\\S+ duration_ms=(?P<ms>\\d+)` | unwrap ms | __error__=\"\" [$__auto]) by (source)", "queryType": "range", "legendFormat": "p95 · {{source}}"}],
       "fieldConfig": {"defaults": {"unit": "ms", "min": 0, "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 10, "spanNulls": true, "showPoints": "always", "pointSize": 4}}, "overrides": [{"matcher": {"id": "byRegexp", "options": ".*decisions\\+extract.*"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "purple"}}]}, {"matcher": {"id": "byRegexp", "options": ".*llm_fallback.*"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "orange"}}]}, {"matcher": {"id": "byRegexp", "options": "^(?!.*extract).*decisions.*"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "green"}}]}, {"matcher": {"id": "byRegexp", "options": ".*\\bllm$"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "blue"}}]}, {"matcher": {"id": "byRegexp", "options": "^p95.*"}, "properties": [{"id": "custom.lineStyle", "value": {"fill": "dash", "dash": [10, 10]}}]}]},
@@ -149,7 +212,7 @@
     {
       "id": 19, "title": "Czas pojedynczych zapytań API (p50 / p95)", "type": "timeseries",
       "description": "Same zapytania HTTP: llm_request = Chat Completions ze wszystkimi narzędziami, decision_request = Decisions API, extract_request = Chat Completions z jednym wymuszonym narzędziem. W trybie shadow chat i Decisions dotyczą tych samych nagrań.",
-      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 41},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 62},
       "datasource": {"type": "loki", "uid": "loki"},
       "targets": [{"refId": "A", "expr": "quantile_over_time(0.5, {namespace=\"open-lexa\", container=\"receiver\"} |= \"llm_request \" | regexp `duration_ms=(?P<ms>\\d+)` | unwrap ms | __error__=\"\" [$__auto]) by (container)", "queryType": "range", "legendFormat": "p50 · chat (wszystkie narzędzia)"}, {"refId": "B", "expr": "quantile_over_time(0.5, {namespace=\"open-lexa\", container=\"receiver\"} |= \"decision_request \" | regexp `duration_ms=(?P<ms>\\d+)` | unwrap ms | __error__=\"\" [$__auto]) by (container)", "queryType": "range", "legendFormat": "p50 · decisions"}, {"refId": "C", "expr": "quantile_over_time(0.5, {namespace=\"open-lexa\", container=\"receiver\"} |= \"extract_request \" | regexp `duration_ms=(?P<ms>\\d+)` | unwrap ms | __error__=\"\" [$__auto]) by (container)", "queryType": "range", "legendFormat": "p50 · chat extract"}, {"refId": "D", "expr": "quantile_over_time(0.95, {namespace=\"open-lexa\", container=\"receiver\"} |= \"llm_request \" | regexp `duration_ms=(?P<ms>\\d+)` | unwrap ms | __error__=\"\" [$__auto]) by (container)", "queryType": "range", "legendFormat": "p95 · chat (wszystkie narzędzia)"}, {"refId": "E", "expr": "quantile_over_time(0.95, {namespace=\"open-lexa\", container=\"receiver\"} |= \"decision_request \" | regexp `duration_ms=(?P<ms>\\d+)` | unwrap ms | __error__=\"\" [$__auto]) by (container)", "queryType": "range", "legendFormat": "p95 · decisions"}, {"refId": "F", "expr": "quantile_over_time(0.95, {namespace=\"open-lexa\", container=\"receiver\"} |= \"extract_request \" | regexp `duration_ms=(?P<ms>\\d+)` | unwrap ms | __error__=\"\" [$__auto]) by (container)", "queryType": "range", "legendFormat": "p95 · chat extract"}],
       "fieldConfig": {"defaults": {"unit": "ms", "min": 0, "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 10, "spanNulls": true, "showPoints": "always", "pointSize": 4}}, "overrides": [{"matcher": {"id": "byRegexp", "options": ".*chat \\(wszystkie.*"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "blue"}}]}, {"matcher": {"id": "byRegexp", "options": ".*decisions$"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "green"}}]}, {"matcher": {"id": "byRegexp", "options": ".*extract$"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "purple"}}]}, {"matcher": {"id": "byRegexp", "options": "^p95.*"}, "properties": [{"id": "custom.lineStyle", "value": {"fill": "dash", "dash": [10, 10]}}]}]},
@@ -158,7 +221,7 @@
     {
       "id": 20, "title": "Pewność Decisions (wybór narzędzia)", "type": "timeseries",
       "description": "Pewność wybranej wartości pytania „tool” (log decision_result, także w shadow). Pomaga ustawić próg pewności w Ustawienia → LLM: poniżej progu odbiornik odpowiada „nie zrozumiałam”.",
-      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 49},
+      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 70},
       "datasource": {"type": "loki", "uid": "loki"},
       "targets": [{"refId": "A", "expr": "quantile_over_time(0.1, {namespace=\"open-lexa\", container=\"receiver\"} |= \"decision_result \" | regexp `confidence=(?P<conf>[0-9.]+)` | unwrap conf | __error__=\"\" [$__auto]) by (container)", "queryType": "range", "legendFormat": "p10"}, {"refId": "B", "expr": "quantile_over_time(0.5, {namespace=\"open-lexa\", container=\"receiver\"} |= \"decision_result \" | regexp `confidence=(?P<conf>[0-9.]+)` | unwrap conf | __error__=\"\" [$__auto]) by (container)", "queryType": "range", "legendFormat": "p50"}],
       "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0, "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 10, "spanNulls": true, "showPoints": "always", "pointSize": 4}}, "overrides": []},
@@ -167,7 +230,7 @@
     {
       "id": 21, "title": "Shadow: zgodność w czasie", "type": "timeseries",
       "description": "Porównania decision_shadow: zgodne (narzędzie i argumenty), inne argumenty, inne narzędzie.",
-      "gridPos": {"h": 7, "w": 12, "x": 12, "y": 49},
+      "gridPos": {"h": 7, "w": 12, "x": 12, "y": 70},
       "datasource": {"type": "loki", "uid": "loki"},
       "targets": [{"refId": "A", "expr": "sum(count_over_time({namespace=\"open-lexa\", container=\"receiver\"} |= \"decision_shadow \" |= \"agree_args=True\" [$__auto]))", "queryType": "range", "legendFormat": "zgodne"}, {"refId": "B", "expr": "sum(count_over_time({namespace=\"open-lexa\", container=\"receiver\"} |= \"decision_shadow \" |= \"agree_tool=True\" |= \"agree_args=False\" [$__auto]))", "queryType": "range", "legendFormat": "inne argumenty"}, {"refId": "C", "expr": "sum(count_over_time({namespace=\"open-lexa\", container=\"receiver\"} |= \"decision_shadow \" |= \"agree_tool=False\" [$__auto]))", "queryType": "range", "legendFormat": "inne narzędzie"}],
       "fieldConfig": {"defaults": {"unit": "none", "min": 0, "custom": {"drawStyle": "bars", "fillOpacity": 80, "stacking": {"mode": "normal", "group": "A"}}, "decimals": 0}, "overrides": [{"matcher": {"id": "byName", "options": "zgodne"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "green"}}]}, {"matcher": {"id": "byName", "options": "inne argumenty"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "orange"}}]}, {"matcher": {"id": "byName", "options": "inne narzędzie"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "red"}}]}]},
@@ -176,7 +239,7 @@
     {
       "id": 22, "title": "Shadow: rozbieżności", "type": "logs",
       "description": "Linie decision_shadow, w których Decisions różni się od Chat Completions albo się nie powiodło. Szczegóły (argumenty) są w archiwum nagrania, pole agent.shadow; filtruj po session=.",
-      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 56},
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 77},
       "datasource": {"type": "loki", "uid": "loki"},
       "targets": [{"refId": "A", "expr": "{namespace=\"open-lexa\", container=\"receiver\"} |= \"decision_shadow \" |~ \"agree_args=False|status=failed\"", "queryType": "range"}],
       "options": {"showTime": true, "wrapLogMessage": true, "sortOrder": "Descending", "enableLogDetails": true}
@@ -184,14 +247,14 @@
     {
       "id": 7, "title": "Trace’y receivera", "type": "table",
       "description": "Wybierz trace, aby zobaczyć jego spany w Tempo. Puste wyniki mogą oznaczać brak nowych nagrań.",
-      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 64},
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 85},
       "datasource": {"type": "tempo", "uid": "tempo"},
       "targets": [{"refId": "A", "queryType": "traceql", "tableType": "traces", "query": "{ resource.service.name = \"open-lexa-receiver\" }", "limit": 50}]
     },
     {
       "id": 8, "title": "Logi Open Lexa", "type": "logs",
       "description": "Logi mogą zawierać transkrypcje i dane wrażliwe. Rekordy w aktywnym spanie zawierają trace_id.",
-      "gridPos": {"h": 12, "w": 24, "x": 0, "y": 72},
+      "gridPos": {"h": 12, "w": 24, "x": 0, "y": 93},
       "datasource": {"type": "loki", "uid": "loki"},
       "targets": [{"refId": "A", "expr": "{namespace=\"open-lexa\"}", "queryType": "range"}],
       "options": {"showTime": true, "showLabels": true, "showCommonLabels": false, "wrapLogMessage": true, "sortOrder": "Descending"}
@@ -199,7 +262,7 @@
     {
       "id": 23, "title": "UDP → MCP: średnia, minimum i maksimum (24 h)", "type": "stat",
       "description": "Czas od pierwszego zaakceptowanego pakietu UDP do powrotu wywołania MCP: odbiór, kolejka, STT, LLM, zapowiedź przed narzędziem i samo narzędzie. Obejmuje zakończone wywołania niezależnie od statusu; pomija prośby bez wywołania narzędzia. Bez archiwizacji i zapowiedzi błędu po wywołaniu. Brak próbek oznacza brak danych, nie zero.",
-      "gridPos": {"h": 5, "w": 24, "x": 0, "y": 84},
+      "gridPos": {"h": 5, "w": 24, "x": 0, "y": 105},
       "datasource": {"type": "loki", "uid": "loki"},
       "targets": [
         {"refId": "A", "expr": "avg_over_time({namespace=\"open-lexa\"} |= \" request_tool_total \" | logfmt | unwrap duration_ms | __error__=\"\" [24h]) by ()", "legendFormat": "Średnia", "queryType": "instant"},
@@ -212,7 +275,7 @@
     {
       "id": 24, "title": "UDP → MCP: czasy dobowe (7 dni)", "type": "timeseries",
       "description": "Średnia ważona liczbą wywołań, minimum i maksimum ze wszystkich receiverów. Każdy punkt obejmuje poprzednie 24 h według czasu zakończenia MCP; krok 1 dzień (nie lokalne dni kalendarzowe). Obejmuje także nieudane wywołania. Dane pojawią się po wdrożeniu receivera z logiem request_tool_total.",
-      "gridPos": {"h": 11, "w": 24, "x": 0, "y": 89},
+      "gridPos": {"h": 11, "w": 24, "x": 0, "y": 110},
       "datasource": {"type": "loki", "uid": "loki"},
       "timeFrom": "7d",
       "interval": "1d",

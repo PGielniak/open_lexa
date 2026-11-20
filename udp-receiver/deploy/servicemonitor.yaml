@@ -1,0 +1,16 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: open-lexa
+  labels:
+    app.kubernetes.io/name: open-lexa
+    # kube-prometheus-stack only picks up monitors with its release label.
+    release: monitoring
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: health
+  endpoints:
+    - port: health
+      path: /metrics
+      interval: 30s

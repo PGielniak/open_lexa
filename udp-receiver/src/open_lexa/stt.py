@@ -23,6 +23,7 @@ from opentelemetry import trace
 from opentelemetry.propagate import inject
 
 from .audio import wav_bytes
+from .metrics import endpoint_host, record_usage
 
 LOG = logging.getLogger('open_lexa.stt')
 TRACER = trace.get_tracer('open_lexa.stt')
@@ -115,7 +116,12 @@ class OpenAITranscriber:
             inject(headers)
             if headers:
                 kwargs['extra_headers'] = headers
-        return self._client.audio.transcriptions.create(**kwargs).text.strip()
+        response = self._client.audio.transcriptions.create(**kwargs)
+        # Token-billed models (gpt-*-transcribe) report usage; Whisper reports seconds.
+        record_usage('transcription', self.model,
+                     endpoint_host(getattr(self._client, 'base_url', None)),
+                     getattr(response, 'usage', None))
+        return response.text.strip()
 
     def transcribe_all(self, pcm: bytes, language: str) -> list[TranscriptResult]:
         """Call the backend and keep a failure as data instead of an exception."""

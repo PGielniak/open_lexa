@@ -195,7 +195,7 @@ Po ustawieniu `SMB_SERVER` i `SMB_SHARE` każde nagranie jest zapisywane na udzi
 
 Zapis odbywa się w osobnym wątku z kolejką na 16 nagrań, już po obsłudze komendy, więc wolny lub niedostępny udział nie blokuje transkrypcji ani komend. Błąd zapisu lub przepełniona kolejka są logowane i liczone w `archive_failures` (`/healthz`); kolejne nagranie nawiązuje połączenie od nowa. W `--dry-run` archiwum jest wyłączone.
 
-Odbiornik wystawia też `GET /healthz` i `GET /readyz` na porcie 8080 (`OPEN_LEXA_HEALTH_PORT`, `0` wyłącza). `/readyz` zwraca 503, dopóki backend STT nie został poprawnie zainicjalizowany.
+Odbiornik wystawia też `GET /healthz` i `GET /readyz` na porcie 8080 (`OPEN_LEXA_HEALTH_PORT`, `0` wyłącza). `/readyz` zwraca 503, dopóki backend STT nie został poprawnie zainicjalizowany. Na tym samym porcie `GET /metrics` wystawia metryki Prometheusa z liczbą tokenów wysłanych do chmurowych API i z nich odebranych (zob. [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md)).
 
 #### Osobne API Whisper w Kubernetes
 
