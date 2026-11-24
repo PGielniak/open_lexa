@@ -503,7 +503,8 @@ class SonosSpeaker:
     @staticmethod
     def _add_share_link(coordinator, uri: str, title: str) -> int:
         from soco.plugins.sharelink import ShareLinkPlugin
-        return ShareLinkPlugin(coordinator).add_share_link_to_queue(uri, dc_title=title)
+        # SoCo pastes dc_title into DIDL-Lite unescaped: a bare '&' gets UPnP 800.
+        return ShareLinkPlugin(coordinator).add_share_link_to_queue(uri, dc_title=escape(title))
 
     # --- announcements -------------------------------------------------------------
 

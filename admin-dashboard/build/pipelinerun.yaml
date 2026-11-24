@@ -35,4 +35,4 @@ spec:
       emptyDir: {}
   params:
     - name: image
-      value: ghcr.io/pgielniak/open-lexa-admin:latency-20261120
+      value: ghcr.io/pgielniak/open-lexa-admin:sharelink-20261122
