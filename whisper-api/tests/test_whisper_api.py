@@ -103,3 +103,27 @@ def test_api_accepts_openai_gpt_transcribe_languages_list():
             'gpt-transcribe', api_key='not-needed', base_url=f'{address}/v1')
         assert cloud_backend.transcribe(pcm, 'pl') == 'Włącz światło'
         assert hailo.calls == [(pcm, 'pl')]
+
+
+def test_reply_to_a_client_that_hung_up_is_not_an_error():
+    """A kubelet probe that gave up before the reply must not raise BrokenPipeError."""
+    from open_lexa_whisper.api import WhisperRequestHandler
+
+    class HungUp:
+        def write(self, data):
+            raise BrokenPipeError(32, 'Broken pipe')
+
+        def flush(self):
+            pass
+
+    handler = WhisperRequestHandler.__new__(WhisperRequestHandler)
+    handler.request_version = 'HTTP/1.1'
+    handler.requestline = 'GET /healthz HTTP/1.1'
+    handler.command, handler.path = 'GET', '/healthz'
+    handler.client_address = ('10.42.1.1', 40630)
+    handler.wfile = HungUp()
+    handler.close_connection = False
+
+    handler._json(200, {'ready': True})
+
+    assert handler.close_connection

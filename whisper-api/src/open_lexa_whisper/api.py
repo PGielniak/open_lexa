@@ -398,13 +398,19 @@ class WhisperRequestHandler(BaseHTTPRequestHandler):
 
     def _send(self, status: int, body: bytes, content_type: str = 'application/json', *,
               headers: dict[str, str] | None = None) -> None:
-        self.send_response(status)
-        self.send_header('Content-Type', f'{content_type}; charset=utf-8')
-        self.send_header('Content-Length', str(len(body)))
-        for name, value in (headers or {}).items():
-            self.send_header(name, value)
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header('Content-Type', f'{content_type}; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # The client (usually a kubelet probe past its timeout) hung up
+            # before the reply; nothing to answer, not a server error.
+            self.close_connection = True
+            LOG.debug('client_disconnected path=%s status=%d', self.path, status)
 
     def _json(self, status: int, body: dict[str, Any], *, headers: dict[str, str] | None = None) -> None:
         self._send(status, json.dumps(body, ensure_ascii=False).encode(), headers=headers)
