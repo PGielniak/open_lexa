@@ -352,7 +352,7 @@ def test_sonos_queue_default_and_volume_control():
 
 
 def test_sonos_queue_does_not_interrupt_and_playback_uses_coordinator(monkeypatch):
-    from open_lexa.handlers.sonos.sonos import SonosSpeaker
+    from open_lexa.handlers.sonos.sonos import STREAM_START_TIMEOUT, SonosSpeaker
 
     calls = []
 
@@ -368,11 +368,12 @@ def test_sonos_queue_does_not_interrupt_and_playback_uses_coordinator(monkeypatc
     speaker = SonosSpeaker('192.168.0.2')
     speaker._device = Device()
     monkeypatch.setattr(SonosSpeaker, '_add_share_link', staticmethod(
-        lambda target, uri, title: calls.append(('enqueue', target, uri, title)) or 4))
+        lambda target, uri, title, *, timeout: (
+            calls.append(('enqueue', target, uri, title, timeout)) or 4)))
     assert speaker.enqueue_spotify('spotify:playlist:dnb', 'DnB') == 4
-    assert calls == [('enqueue', coordinator, 'spotify:playlist:dnb', 'DnB')]
+    assert calls == [('enqueue', coordinator, 'spotify:playlist:dnb', 'DnB', STREAM_START_TIMEOUT)]
     speaker.play_spotify('spotify:track:song', 'Song')
-    assert calls[-2:] == [('enqueue', coordinator, 'spotify:track:song', 'Song'),
+    assert calls[-2:] == [('enqueue', coordinator, 'spotify:track:song', 'Song', STREAM_START_TIMEOUT),
                           ('play_from_queue', 3)]
 
 

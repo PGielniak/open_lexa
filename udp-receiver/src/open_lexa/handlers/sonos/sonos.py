@@ -495,16 +495,20 @@ class SonosSpeaker:
         """Queue and play a spotify:track/album/playlist URI through ShareLink."""
         coordinator = self.coordinator
 
-        index = self._call(f'adding {uri} to the queue',
-                           self._add_share_link, coordinator, uri, title)
+        index = self._call(f'adding {uri} to the queue', self._add_share_link,
+                           coordinator, uri, title, timeout=self._start_timeout())
         self._call(f'playing {uri} from queue position {index}',
                    coordinator.play_from_queue, index - 1)
 
     @staticmethod
-    def _add_share_link(coordinator, uri: str, title: str) -> int:
+    def _add_share_link(coordinator, uri: str, title: str, *, timeout: float) -> int:
         from soco.plugins.sharelink import ShareLinkPlugin
         # SoCo pastes dc_title into DIDL-Lite unescaped: a bare '&' gets UPnP 800.
-        return ShareLinkPlugin(coordinator).add_share_link_to_queue(uri, dc_title=escape(title))
+        # AddURIToQueue resolves the item through the Sonos cloud (a playlist
+        # lists every track), so it gets the stream-start timeout, not the 5 s
+        # one. No retry: a read timeout may still have queued the item.
+        return ShareLinkPlugin(coordinator).add_share_link_to_queue(
+            uri, dc_title=escape(title), timeout=timeout)
 
     # --- announcements -------------------------------------------------------------
 
@@ -622,4 +626,4 @@ class SonosSpeaker:
     def enqueue_spotify(self, uri: str, title: str = '') -> int:
         """Append a Spotify item without changing the current transport state."""
         return self._call(f'adding {uri} to the queue', self._add_share_link,
-                          self.coordinator, uri, title)
+                          self.coordinator, uri, title, timeout=self._start_timeout())
