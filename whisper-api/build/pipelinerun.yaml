@@ -38,4 +38,4 @@ spec:
       emptyDir: {}
   params:
     - name: image
-      value: ghcr.io/pgielniak/open-lexa-whisper-hailo:0.3.0-hailort5.5.0-whisper-multi
+      value: ghcr.io/pgielniak/open-lexa-whisper-hailo:0.3.1-hailort5.5.0-whisper-multi
