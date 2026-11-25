@@ -1,9 +1,9 @@
 # Lokalny model do tool callingu na Hailo-10H (zamiast GPT)
 
-> **Wstrzymane.** Szybszy wybór narzędzia realizuje teraz OpenAI Decisions API
-> (`decider: decisions`, zob. [HANDLERS.md](HANDLERS.md)). Hailo nie obsługuje
-> tego API, więc Gemma4 na Hailo zostaje modelem do rozmowy w Open WebUI. Plan
-> poniżej zostaje na wypadek powrotu do lokalnego modelu.
+> **Wstrzymane.** Wybór narzędzia robi Chat Completions w chmurze, a stałe
+> krótkie polecenia szybka ścieżka bez modelu (zob. [HANDLERS.md](HANDLERS.md)).
+> Gemma4 na Hailo zostaje modelem do rozmowy w Open WebUI. Plan poniżej zostaje
+> na wypadek powrotu do lokalnego modelu.
 
 Jak dotrenować mały LLM tak, żeby wybierał narzędzie Sonos i jego argumenty zamiast
 GPT, i uruchomić go jako HEF na Hailo-10H. Zbiór danych do speech-to-text opisuje

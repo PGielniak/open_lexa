@@ -208,8 +208,7 @@ class SonosHandler(CommandHandler):
     def list_tools(self) -> list[MCPTool]:
         """Static tools, with the configured stations as ``examples`` for ``station``.
 
-        The Decisions API turns ``examples`` into a closed choice (plus "other"),
-        so known stations need no text generation; chat models get them as hints.
+        The model gets them as hints for the station name.
         """
         stations = _station_list([self.default_radio, *self.radio_stations])
         tools = []

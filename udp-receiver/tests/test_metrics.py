@@ -152,36 +152,3 @@ def test_stop_saves_on_the_ledger_thread():
     ledger.stop()
     assert json.loads(store.files[USAGE_PATH])['days']
 
-
-def test_decisions_and_extract_requests_are_counted(ledger):
-    calls = []
-
-    class LLM:
-        model, decider = 'gpt-small', 'decisions'
-        decision_model, decision_threshold = 'gpt-6-luna', 0.6
-        settings = {'url': 'https://api.openai.com/v1'}
-        stats = {'calls': 0, 'failures': 0}
-
-        def decide(self, body):
-            calls.append('decide')
-            return {'answers': [{'type': 'choice', 'name': 'tool', 'choice': 'none',
-                                 'confidence': 0.9}],
-                    'usage': {'input_tokens': 40, 'output_tokens': 3}}
-
-    from open_lexa.handlers.base import MCPServer, MCPTool, HandlerResult
-
-    class Server(MCPServer):
-        id = 'test'
-        tools = (MCPTool('play', 'Włącz', {'type': 'object', 'properties': {}}),)
-
-        def handle(self, request):
-            return HandlerResult.handled('OK')
-
-    dispatcher = Dispatcher([Server()])
-    dispatcher.apply_config({'test': {'enabled': True}})
-    labels = dict(api='decisions', model='gpt-6-luna', endpoint='api.openai.com', location='cloud')
-    before = tokens(type='input', **labels)
-    assert process('hm', LLM(), dispatcher)['status'] == 'no_tool'
-    assert calls == ['decide']
-    assert tokens(type='input', **labels) - before == 40
-    assert ledger.totals()['day'] == {'input': 40, 'output': 3}

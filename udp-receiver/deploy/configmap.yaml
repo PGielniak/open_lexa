@@ -46,12 +46,5 @@ data:
   # LLM_MODEL: "gpt-4o-mini"
   # LLM_URL: "https://api.openai.com/v1"
   # LLM_TIMEOUT: "15"
-  # Tool choice: chat (Chat Completions tool calling), decisions (OpenAI
-  # Decisions API picks the tool; chat only fills free-text arguments) or
-  # shadow (chat executes, decisions is logged for comparison). decisions and
-  # shadow need LLM_URL on api.openai.com. See docs/HANDLERS.md.
-  # LLM_DECIDER: "chat"
-  # LLM_DECISION_MODEL: "gpt-6-luna"
-  # LLM_DECISION_THRESHOLD: "0.6"
   # Fixed transport/volume phrases ("stop", "głośność na 20") skip the model.
   # LLM_FAST_PATH: "on"

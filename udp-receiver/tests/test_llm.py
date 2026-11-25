@@ -19,3 +19,10 @@ def test_llm_configuration_and_legacy_fallback():
 def test_invalid_llm_settings(settings):
     with pytest.raises(LLMConfigError):
         validate_settings(settings)
+
+
+def test_legacy_decider_keys_are_ignored():
+    settings = validate_settings({'mode': 'always', 'model': 'm', 'api_key': 'k',
+                                  'url': 'http://hailo-llm:8000/v1', 'decider': 'decisions',
+                                  'decision_model': 'gpt-6-luna', 'decision_threshold': '2'})
+    assert not {'decider', 'decision_model', 'decision_threshold'} & settings.keys()

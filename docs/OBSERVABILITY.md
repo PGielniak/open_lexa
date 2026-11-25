@@ -28,8 +28,7 @@ The receiver serves Prometheus metrics at `GET /metrics` on the health port
 
 - `open_lexa_llm_tokens_total{api, model, endpoint, location, type}` counts
   tokens from the `usage` field of each response: `api="chat"` for Chat
-  Completions tool calling and argument extraction, `api="decisions"` for the
-  Decisions API (including shadow-mode requests) and `api="transcription"` for
+  Completions tool calling and `api="transcription"` for
   token-billed STT (`gpt-*-transcribe`). Responses without `usage` add nothing. `type` is `input` or `output`; `endpoint` is the API
   host and `location` is `local` for in-cluster, LAN, tailnet (`*.ts.net`,
   100.64.0.0/10) or loopback hosts (hailo-llm, the local Whisper API),
@@ -72,21 +71,15 @@ month-to-date curves, daily bars and tokens per API/model (see *Token usage
 metrics*); it stays empty until a receiver image with `/metrics` is deployed.
 This component does not modify application deployments.
 
-The **Wybór narzędzia: Chat Completions vs Decisions API** section compares the
-two ways of choosing an MCP tool (see [HANDLERS.md](HANDLERS.md)). All panels are
-LogQL over receiver logs, so they need the receiver image that logs
-`agent_decision`:
+The **Wybór narzędzia** section shows how an MCP tool is chosen (see
+[HANDLERS.md](HANDLERS.md)). All panels are LogQL over receiver logs, so they
+need the receiver image that logs `agent_decision`:
 
-- p50/p95 decision time per path (`agent_decision source=` `fast`, `llm`,
-  `decisions`, `decisions+extract`, `llm_fallback`), as a range summary and over
-  time (`fast` = fixed phrase without a model call, always 0 ms);
-- p50/p95 of the individual API calls: `llm_request` (chat with every tool),
-  `decision_request` (Decisions API) and `extract_request` (chat with one forced
-  tool);
-- share of decisions per path, fallbacks to chat (`decision_fallback`);
-- Decisions confidence p10/p50 (`decision_result`) for tuning the threshold;
-- in `shadow` mode: agreement rate, agreement over time and a log of
-  disagreements (`decision_shadow`).
+- p50/p95 decision time per path (`agent_decision source=` `fast` or `llm`), as
+  a range summary and over time (`fast` = fixed phrase without a model call,
+  always 0 ms);
+- p50/p95 of the Chat Completions request itself (`llm_request`);
+- share of decisions per path.
 
 Sonos steps are logged as `sonos_step session=… step=… status=… duration_ms=…`:
 `favorites`, `tunein_search`, `spotify_search`, `set_uri`, `play` (how long the

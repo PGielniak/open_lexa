@@ -174,7 +174,7 @@ Następnie STT:
 
 Po zakończeniu wypowiedzi program wypisuje rozpoznany tekst. `--save-dir recordings` można stosować również z STT; WAV jest zapisywany przed wywołaniem backendu. Bez tej opcji audio pozostaje w pamięci. Logi trafiają na stderr, transkrypcja na stdout.
 
-Każda niepusta transkrypcja trafia do LLM z opisami narzędzi MCP włączonych serwerów. Model może wybrać narzędzie i jego argumenty; odbiornik sprawdza schemat i wykonuje wywołanie. Szybszą alternatywą jest OpenAI Decisions API (`LLM_DECIDER=decisions` albo tryb porównawczy `shadow`, zob. [docs/HANDLERS.md](docs/HANDLERS.md)). Lokalny Sonos/Spotify i zewnętrzne serwery HTTP konfiguruje się w panelu admina. Bez LLM lub przy błędzie nie ma awaryjnego wykonania przez reguły NLU. Wynik trafia do sidecara w `agent`.
+Każda niepusta transkrypcja trafia do LLM z opisami narzędzi MCP włączonych serwerów. Model może wybrać narzędzie i jego argumenty; odbiornik sprawdza schemat i wykonuje wywołanie. Stałe krótkie polecenia („stop”, „głośność na 20”) rozpoznaje szybka ścieżka bez modelu (zob. [docs/HANDLERS.md](docs/HANDLERS.md)). Lokalny Sonos/Spotify i zewnętrzne serwery HTTP konfiguruje się w panelu admina. Bez LLM lub przy błędzie nie ma awaryjnego wykonania przez reguły NLU. Wynik trafia do sidecara w `agent`.
 
 LLM skonfigurujesz w panelu albo zmiennymi `LLM_MODEL`, `LLM_API_KEY`,
 `LLM_URL` i `LLM_TIMEOUT`. Plik `_config/llm.json` na SMB ma pierwszeństwo

@@ -428,8 +428,8 @@ def create_app(*, db_path: str, store: Store, username: str, password: str,
                                     http.HTTP_303_SEE_OTHER)
         db.set_setting(conn, 'llm', settings)
         worker.mark_changed()  # publish _config/llm.json for the receiver
-        LOG.info('LLM settings saved (%s / %s, receiver=%s, decider=%s)', settings['url'],
-                 settings['model'], settings['receiver_mode'], settings['decider'])
+        LOG.info('LLM settings saved (%s / %s, receiver=%s)', settings['url'],
+                 settings['model'], settings['receiver_mode'])
         return RedirectResponse('/settings?saved=llm', http.HTTP_303_SEE_OTHER)
 
     @app.post('/settings/llm-test', dependencies=protected)
@@ -439,10 +439,7 @@ def create_app(*, db_path: str, store: Store, username: str, password: str,
         raw = {**stored,
                'url': (form.get('url') or '').strip() or stored.get('url', ''),
                'model': (form.get('model') or '').strip() or stored.get('model', ''),
-               'api_key': (form.get('api_key') or '').strip() or stored.get('api_key', ''),
-               'decider': (form.get('decider') or '').strip() or stored.get('decider', ''),
-               'decision_model': ((form.get('decision_model') or '').strip()
-                                  or stored.get('decision_model', ''))}
+               'api_key': (form.get('api_key') or '').strip() or stored.get('api_key', '')}
         try:
             tester = llm_test_factory(llm.validate_llm(raw))
             message = await run_in_threadpool(tester.test)

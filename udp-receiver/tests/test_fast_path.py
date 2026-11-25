@@ -1,14 +1,52 @@
 """Fixed transport/volume phrases decided without a model call."""
+import json
 import logging
+from types import SimpleNamespace as NS
 
 import pytest
 
 from open_lexa.fast_path import match
+from open_lexa.handlers import Dispatcher
+from open_lexa.handlers.base import HandlerResult
+from open_lexa.handlers.sonos.handler import SonosHandler
 from open_lexa.llm import LLMConfigError, ToolLLM, validate_settings
-from open_lexa.numbers import only_integer
+from open_lexa.numbers import find_integers, only_integer
 from open_lexa.tool_agent import process
 
-from test_decisions import FakeLLM, dispatcher
+
+class FakeSonos(SonosHandler):
+    """Records tool calls instead of talking to a speaker."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def handle(self, request):
+        self.calls.append((request.tool, dict(request.arguments)))
+        return HandlerResult.handled('OK')
+
+
+def dispatcher():
+    server = FakeSonos()
+    result = Dispatcher([server])
+    result.apply_config({'sonos': {'enabled': True, 'speaker_ip': '10.0.0.2',
+                                   'radio_stations': 'RMF FM, Radio 357'}})
+    return result, server
+
+
+class FakeLLM:
+    """ToolLLM stand-in: every Chat Completions request calls ``tool`` with no arguments."""
+
+    def __init__(self, tool):
+        self.model, self.tool = 'gpt-small', tool
+        self.stats = {'calls': 0, 'failures': 0}
+        self.chats = []
+        self.client = NS(chat=NS(completions=NS(create=self._chat)))
+
+    def _chat(self, **params):
+        self.chats.append(params)
+        call = NS(function=NS(name=self.tool, arguments=json.dumps({})))
+        return NS(choices=[NS(message=NS(tool_calls=[call], content=None))])
 
 
 @pytest.fixture
@@ -66,6 +104,14 @@ def test_phrase_needs_its_tool_offered(tools):
     assert match('stop', tools) is None
 
 
+def test_polish_numbers():
+    assert find_integers('ustaw głośność na dwadzieścia pięć procent') == [25]
+    assert find_integers('ciszej o pięciu') == [5]
+    assert find_integers('glosnosc na trzydziesci') == [30]
+    assert find_integers('daj 40%') == [40]
+    assert find_integers('głośniej') == []
+
+
 def test_only_integer():
     assert only_integer('trzydzieści') == 30
     assert only_integer('25 procent') == 25
@@ -74,17 +120,16 @@ def test_only_integer():
     assert only_integer('') is None
 
 
-def test_process_skips_the_model_and_shadow(caplog):
+def test_process_skips_the_model(caplog):
     caplog.set_level(logging.INFO, logger='open_lexa.tool_agent')
     disp, server = dispatcher()
-    llm = FakeLLM('play_music', decider='shadow')
+    llm = FakeLLM('play_music')
     llm.fast_path = True
     result = process('Ustaw głośność na dwadzieścia.', llm, disp, session='abc')
     assert result['status'] == 'handled'
     assert server.calls == [('volume_set', {'level': 20})]
     assert result['decision'] == {'source': 'fast', 'tool': 'volume_set', 'duration_ms': 0}
-    assert 'shadow' not in result
-    assert llm.chats == [] and llm.bodies == []
+    assert llm.chats == []
     assert llm.stats == {'calls': 0, 'failures': 0, 'fast_path_hits': 1}
     assert any('agent_decision session=abc source=fast tool=volume_set' in r.getMessage()
                for r in caplog.records)
@@ -94,7 +139,7 @@ def test_process_uses_the_model_when_fast_path_is_off():
     disp, server = dispatcher()
     llm = FakeLLM('stop')  # no fast_path attribute: off
     result = process('zatrzymaj muzykę', llm, disp)
-    assert result['decision']['source'] == 'decisions' and len(llm.bodies) == 1
+    assert result['decision']['source'] == 'llm' and len(llm.chats) == 1
 
 
 def test_unmatched_text_still_goes_to_the_model():
@@ -102,7 +147,7 @@ def test_unmatched_text_still_goes_to_the_model():
     llm = FakeLLM('play_music')
     llm.fast_path = True
     result = process('włącz muzykę', llm, disp)
-    assert result['decision']['source'] == 'decisions' and server.calls == [('play_music', {})]
+    assert result['decision']['source'] == 'llm' and server.calls == [('play_music', {})]
 
 
 def test_setting_defaults_on_and_can_be_turned_off():
