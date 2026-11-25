@@ -26,7 +26,7 @@ from dataclasses import replace
 
 from ..base import (CommandHandler, HandlerConfigError, HandlerResult, MCPTool,
                     wait_for_announcement)
-from .sonos import LOG_SESSION, SonosError, SonosSpeaker
+from .sonos import LOG_SESSION, SonosError, SonosSpeaker, timed_step
 from .spotify import SpotifyClient, SpotifyError
 from .tunein import TuneInClient, TuneInError, compact, is_generic_radio
 
@@ -296,7 +296,8 @@ class SonosHandler(CommandHandler):
         query = (request.entities.get('search_query') or '').strip()
         if not query:
             return self._play_default(source_label='Spotify')
-        result = self._resolve_spotify(query, request.text)
+        with timed_step('spotify_search', self._clock):
+            result = self._resolve_spotify(query, request.text)
         wait_for_announcement()
         self.speaker.play_spotify(result['uri'], result['title'])
         return HandlerResult.handled(f"Gram {result['title']} ze Spotify", **result)
@@ -305,7 +306,8 @@ class SonosHandler(CommandHandler):
         query = (request.entities.get('search_query') or '').strip()
         if not query:
             return HandlerResult.skipped('no search query to add to the queue')
-        result = self._resolve_spotify(query, request.text)
+        with timed_step('spotify_search', self._clock):
+            result = self._resolve_spotify(query, request.text)
         position = self.speaker.enqueue_spotify(result['uri'], result['title'])
         return HandlerResult.handled(f"Dodano {result['title']} do kolejki", position=position,
                                      **result)

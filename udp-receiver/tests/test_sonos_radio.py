@@ -98,32 +98,70 @@ def steps(caplog, step):
 
 # --- Play handling ---------------------------------------------------------------------
 
-def test_play_read_timeout_is_still_starting_and_watcher_logs_first_playing(monkeypatch, caplog):
+def _deferred(monkeypatch, speaker):
+    """Collect spawned threads (Play, watcher) instead of running them."""
+    spawned = []
+    speaker._spawn = lambda target, *args: spawned.append((target, args))
+    monkeypatch.setattr(sonos_module, 'PLAY_FAULT_WAIT', 0.01)
+    return spawned
+
+
+def test_unanswered_play_is_still_starting_and_watcher_logs_first_playing(monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger='open_lexa.handlers.sonos')
     clock = Clock()
-    coordinator = Coordinator(clock, set_seconds=0.8, play_seconds=3.0,
-                              play_error=requests.exceptions.ReadTimeout('Read timed out'),
+    coordinator = Coordinator(clock, set_seconds=0.8, play_seconds=12.0,
                               states=['TRANSITIONING'] * 10 + ['PLAYING'])
     speaker, _, _ = make_speaker(monkeypatch, coordinator, clock=clock)
+    spawned = _deferred(monkeypatch, speaker)
     token = sonos_module.LOG_SESSION.set('abc123')
     try:
         speaker.play_tunein('s15990', 'Radio Zet')
     finally:
         sonos_module.LOG_SESSION.reset(token)
 
+    # The command returned while Play was still buffering on its thread.
     assert coordinator.sent == [
-        ('SetAVTransportURI', 'x-sonosapi-stream:s15990?sid=254&flags=8224&sn=0', 20.0),
-        ('Play', 3.0)]
+        ('SetAVTransportURI', 'x-sonosapi-stream:s15990?sid=254&flags=8224&sn=0', 20.0)]
     assert steps(caplog, 'set_uri') == [
         'sonos_step session=abc123 step=set_uri source=tunein scheme=x-sonosapi-stream '
         'status=ok duration_ms=800']
     assert steps(caplog, 'play') == [
         'sonos_step session=abc123 step=play source=tunein scheme=x-sonosapi-stream '
-        'status=pending duration_ms=3000']
-    # 10 polls x 0.5 s after the 3.8 s spent sending: measured from SetAVTransportURI.
+        'status=pending duration_ms=0']
+    for target, args in spawned:  # Play (keeps the full timeout), then the watcher
+        target(*args)
+    assert coordinator.sent[-1] == ('Play', 20.0)
+    assert steps(caplog, 'play_ack') == [
+        'sonos_step session=abc123 step=play_ack source=tunein scheme=x-sonosapi-stream '
+        'status=ok duration_ms=12000']
+    # 0.8 s SetAVTransportURI + 12 s Play + 10 polls x 0.5 s.
     assert steps(caplog, 'first_playing') == [
         'sonos_step session=abc123 step=first_playing source=tunein scheme=x-sonosapi-stream '
-        'status=playing state=PLAYING duration_ms=8800']
+        'status=playing state=PLAYING duration_ms=17800']
+
+
+@pytest.mark.parametrize('error, status', [
+    (requests.exceptions.ReadTimeout('Read timed out'), 'timeout'),
+    (requests.exceptions.ConnectionError('reset'), 'error'),
+])
+def test_late_play_failure_is_logged_after_the_command_returned(monkeypatch, caplog, error, status):
+    caplog.set_level(logging.INFO, logger='open_lexa.handlers.sonos')
+    coordinator = Coordinator(Clock(), play_error=error, states=['STOPPED'])
+    speaker, _, _ = make_speaker(monkeypatch, coordinator, watch=False)
+    spawned = _deferred(monkeypatch, speaker)
+    speaker.play_tunein('s15990', 'Radio Zet')  # no exception: nothing answered in time
+    [(target, args)] = spawned
+    target(*args)
+    [record] = [r for r in caplog.records if 'step=play_ack' in r.getMessage()]
+    assert f'status={status} ' in record.getMessage() and record.levelno == logging.WARNING
+
+
+def test_quick_read_timeout_counts_as_still_starting(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger='open_lexa.handlers.sonos')
+    coordinator = Coordinator(Clock(), play_error=requests.exceptions.ReadTimeout('timed out'))
+    speaker, _, _ = make_speaker(monkeypatch, coordinator, watch=False)
+    speaker.play_tunein('s15990', 'Radio Zet')
+    assert 'status=pending' in steps(caplog, 'play')[0]
 
 
 @pytest.mark.parametrize('error', [
@@ -187,10 +225,10 @@ def test_watcher_stops_when_a_newer_stream_was_started(monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger='open_lexa.handlers.sonos')
     coordinator = Coordinator(Clock(), states=['TRANSITIONING'])
     speaker, _, _ = make_speaker(monkeypatch, coordinator)
-    watchers = []
-    speaker._spawn = lambda target, *args: watchers.append((target, args))
+    spawned = _deferred(monkeypatch, speaker)
     speaker.play_tunein('s15990', 'Radio Zet')
     speaker.play_tunein('s1217', 'RMF FM')
+    watchers = [(t, a) for t, a in spawned if getattr(t, '__name__', '') == '_watch_stream']
     target, args = watchers[0]
     target(*args)
     assert 'status=superseded' in steps(caplog, 'first_playing')[0]

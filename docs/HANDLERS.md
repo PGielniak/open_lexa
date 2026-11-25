@@ -46,10 +46,24 @@ Chat Completions w tym kroku dostaje tylko wybrane narzędzie z wymuszonym
 zapytanie Decisions się nie powiedzie, odbiornik wraca do pełnego Chat Completions
 (log `decision_fallback`).
 
+### Szybka ścieżka bez modelu
+
+Krótkie polecenia sterujące rozpoznaje stała lista fraz
+(`udp-receiver/src/open_lexa/fast_path.py`), bez zapytania do modelu (~1,2 s mniej).
+Dotyczy to „stop”, „zatrzymaj muzykę”, „pauza”, „wznów”, „następny/poprzedni
+utwór”, „głośność na 20”, „głośniej”, „ciszej o pięć” i podobnych. Fraza musi być
+**całą** transkrypcją (bez znaków diakrytycznych, interpunkcji i wielkości liter).
+Wszystko dłuższe lub inne, np. „nie zatrzymuj”, „stop i włącz radio” albo
+„głośność na maksa”, idzie do modelu jak dotąd. Fraza zostaje użyta tylko wtedy,
+gdy jej narzędzie jest włączone, a liczba mieści się w `minimum`/`maximum`.
+Taka decyzja ma `source=fast` i nie uruchamia zapytania `shadow`. Licznik
+`fast_path_hits` jest w `/healthz`. Wyłączenie: `fast_path: "off"` w
+`_config/llm.json` albo `LLM_FAST_PATH=off`.
+
 Decisions API jest dostępne tylko w OpenAI, więc `decisions` i `shadow` wymagają
 URL-a `https://api.openai.com/v1`; Gemma na Hailo (`open-lexa-llm`) zostaje
 modelem do rozmowy w Open WebUI. Wynik `agent` w archiwum zawiera pole
-`decision` (`source`: `llm`, `decisions`, `decisions+extract` albo
+`decision` (`source`: `fast`, `llm`, `decisions`, `decisions+extract` albo
 `llm_fallback`, oraz `confidence` i `duration_ms`), a w trybie `shadow` także
 `shadow` z porównaniem (`agree_tool`, `agree_args`; odbiornik czeka na nie do 2 s,
 liczniki `shadow_agree`/`shadow_disagree` są w `/healthz`). Logi:

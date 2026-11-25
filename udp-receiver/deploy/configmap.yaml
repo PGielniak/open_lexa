@@ -53,3 +53,5 @@ data:
   # LLM_DECIDER: "chat"
   # LLM_DECISION_MODEL: "gpt-6-luna"
   # LLM_DECISION_THRESHOLD: "0.6"
+  # Fixed transport/volume phrases ("stop", "głośność na 20") skip the model.
+  # LLM_FAST_PATH: "on"

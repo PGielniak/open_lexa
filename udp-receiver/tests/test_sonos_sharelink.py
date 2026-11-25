@@ -55,3 +55,47 @@ def test_share_link_uses_stream_start_timeout(method):
     getattr(speaker, method)('spotify:playlist:15opG0vRZvsJk0OXQXm1Jr', 'Subfocus')
 
     assert timeouts == [STREAM_START_TIMEOUT]
+
+
+def test_play_spotify_logs_queue_and_play_steps(caplog):
+    import logging
+
+    from open_lexa.handlers.sonos import sonos as sonos_module
+
+    caplog.set_level(logging.INFO, logger='open_lexa.handlers.sonos')
+    played = []
+    coordinator = SimpleNamespace(
+        avTransport=SimpleNamespace(AddURIToQueue=lambda a, **_: {'FirstTrackNumberEnqueued': '3'}),
+        play_from_queue=played.append)
+    speaker = SonosSpeaker('192.168.0.2')
+    speaker._device = SimpleNamespace(group=SimpleNamespace(coordinator=coordinator))
+    token = sonos_module.LOG_SESSION.set('abc')
+    try:
+        speaker.play_spotify('spotify:playlist:15opG0vRZvsJk0OXQXm1Jr', 'Subfocus')
+    finally:
+        sonos_module.LOG_SESSION.reset(token)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith('sonos_step')]
+    assert played == [2]
+    assert [line.rsplit(' duration_ms=', 1)[0] for line in lines] == [
+        'sonos_step session=abc step=add_to_queue source=spotify kind=playlist status=ok',
+        'sonos_step session=abc step=play_from_queue source=spotify kind=playlist status=ok']
+
+
+def test_failed_queue_step_is_logged_as_error(caplog):
+    import logging
+
+    from open_lexa.handlers.sonos.sonos import SonosError
+
+    caplog.set_level(logging.INFO, logger='open_lexa.handlers.sonos')
+
+    def refuse(arguments, **_):
+        raise RuntimeError('UPnP Error 800')
+
+    coordinator = SimpleNamespace(avTransport=SimpleNamespace(AddURIToQueue=refuse),
+                                  play_from_queue=lambda index: None)
+    speaker = SonosSpeaker('192.168.0.2')
+    speaker._device = SimpleNamespace(group=SimpleNamespace(coordinator=coordinator))
+    with pytest.raises(SonosError):
+        speaker.play_spotify('spotify:track:abc', 'Song')
+    [line] = [r.getMessage() for r in caplog.records if 'step=add_to_queue' in r.getMessage()]
+    assert 'kind=track status=error' in line

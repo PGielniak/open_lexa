@@ -77,8 +77,9 @@ two ways of choosing an MCP tool (see [HANDLERS.md](HANDLERS.md)). All panels ar
 LogQL over receiver logs, so they need the receiver image that logs
 `agent_decision`:
 
-- p50/p95 decision time per path (`agent_decision source=` `llm`, `decisions`,
-  `decisions+extract`, `llm_fallback`), as a range summary and over time;
+- p50/p95 decision time per path (`agent_decision source=` `fast`, `llm`,
+  `decisions`, `decisions+extract`, `llm_fallback`), as a range summary and over
+  time (`fast` = fixed phrase without a model call, always 0 ms);
 - p50/p95 of the individual API calls: `llm_request` (chat with every tool),
   `decision_request` (Decisions API) and `extract_request` (chat with one forced
   tool);
@@ -86,6 +87,14 @@ LogQL over receiver logs, so they need the receiver image that logs
 - Decisions confidence p10/p50 (`decision_result`) for tuning the threshold;
 - in `shadow` mode: agreement rate, agreement over time and a log of
   disagreements (`decision_shadow`).
+
+Sonos steps are logged as `sonos_step session=… step=… status=… duration_ms=…`:
+`favorites`, `tunein_search`, `spotify_search`, `set_uri`, `play` (how long the
+command waited for Play: `pending` = not answered within 0.5 s, the stream is
+buffering), `play_ack` (when Sonos actually answered Play; `timeout`/`error` are
+warnings), `first_playing` (transport reached PLAYING, or `stopped`/`timeout`),
+and for queue playback `clear_queue`, `add_to_queue` and `play_from_queue`
+(`source=spotify kind=track|album|playlist|artist` or `source=favorite`).
 
 Percentiles from `quantile_over_time` are computed over individual log lines and
 are noisy with few utterances; widen the time range for a stable comparison.

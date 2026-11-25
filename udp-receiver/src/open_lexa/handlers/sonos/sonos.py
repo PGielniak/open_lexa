@@ -11,6 +11,7 @@ import logging
 import re
 import threading
 import time
+from contextlib import contextmanager
 from contextvars import ContextVar
 from xml.sax.saxutils import escape
 
@@ -37,10 +38,12 @@ CLIP_URI = re.compile(r'/clips/[0-9a-f]{24}\.mp3$')
 # through the Sonos cloud and Play blocks until the stream has buffered. Both
 # often take longer than the 5 s request timeout used for other commands.
 STREAM_START_TIMEOUT = 20.0
-# Radio Play is only waited on this long. Sonos answers Play once the stream
-# has buffered (7-13 s measured); a read timeout after the request was sent
-# means "still starting", not a failure. The first_playing watcher confirms it.
-PLAY_ACK_TIMEOUT = 3.0
+# Sonos answers a radio Play only once the stream has buffered (7-13 s
+# measured). The request runs on a thread with the full stream-start timeout,
+# so the connection is never dropped mid-request, and the command waits only
+# this long for a quick fault (UPnP error, unreachable speaker). An unanswered
+# Play means "still starting"; the first_playing watcher confirms it.
+PLAY_FAULT_WAIT = 0.5
 # Background watcher for the time until the transport first reports PLAYING
 # (logging only, never delays the tool).
 STREAM_WATCH_SECONDS = 45.0
@@ -103,8 +106,27 @@ def _is_read_timeout(exc: BaseException) -> bool:
     return isinstance(exc, ReadTimeout)
 
 
+@contextmanager
+def timed_step(step: str, clock=time.monotonic, **fields):
+    """Log one ``sonos_step`` line: ``status=ok|error`` and the block's duration."""
+    started = clock()
+    status = 'error'
+    try:
+        yield
+        status = 'ok'
+    finally:
+        extra = ''.join(f' {key}={value}' for key, value in fields.items())
+        LOG.info('sonos_step session=%s step=%s%s status=%s duration_ms=%d',
+                 LOG_SESSION.get() or '-', step, extra, status, _ms(clock() - started))
+
+
+def _spotify_kind(uri: str) -> str:
+    parts = (uri or '').split(':')
+    return parts[1] if len(parts) > 2 and parts[0] == 'spotify' else '-'
+
+
 def _daemon(target, *args) -> None:
-    threading.Thread(target=target, args=args, daemon=True, name='sonos-stream-watch').start()
+    threading.Thread(target=target, args=args, daemon=True, name='sonos-stream').start()
 
 
 def _is_illegal_mime_type(exc: Exception) -> bool:
@@ -364,14 +386,16 @@ class SonosSpeaker:
                      str(favorite.get('uri') or '').split('?', 1)[0][:60])
             self._play_container(coordinator, favorite)
 
-    @staticmethod
-    def _play_container(coordinator, favorite: dict) -> None:
-        coordinator.clear_queue()
-        coordinator.avTransport.AddURIToQueue([
-            ('InstanceID', 0), ('EnqueuedURI', favorite['uri']),
-            ('EnqueuedURIMetaData', favorite.get('meta') or ''),
-            ('DesiredFirstTrackNumberEnqueued', 0), ('EnqueueAsNext', 0)])
-        coordinator.play_from_queue(0)
+    def _play_container(self, coordinator, favorite: dict) -> None:
+        with timed_step('clear_queue', self._clock, source='favorite'):
+            coordinator.clear_queue()
+        with timed_step('add_to_queue', self._clock, source='favorite'):
+            coordinator.avTransport.AddURIToQueue([
+                ('InstanceID', 0), ('EnqueuedURI', favorite['uri']),
+                ('EnqueuedURIMetaData', favorite.get('meta') or ''),
+                ('DesiredFirstTrackNumberEnqueued', 0), ('EnqueueAsNext', 0)])
+        with timed_step('play_from_queue', self._clock, source='favorite'):
+            coordinator.play_from_queue(0)
 
     def _start_timeout(self) -> float:
         return max(float(self.timeout), STREAM_START_TIMEOUT)
@@ -395,10 +419,12 @@ class SonosSpeaker:
         """Start a radio stream without waiting for it to buffer.
 
         SetAVTransportURI keeps the long stream-start timeout and every error
-        from it fails the command. Play is sent with ``PLAY_ACK_TIMEOUT``: a UPnP
-        fault or connection error is still a failure, but a *read* timeout means
-        the speaker accepted the request and is buffering, so the command
-        succeeds. A background watcher logs when the transport reaches PLAYING.
+        from it fails the command. Play is sent on a thread, also with the
+        stream-start timeout, so the HTTP connection stays open until Sonos
+        answers (``step=play_ack``). The command waits ``PLAY_FAULT_WAIT`` for
+        it: a UPnP fault or connection error in that window still fails the
+        command, no answer yet means the speaker is buffering. A background
+        watcher logs when the transport reaches PLAYING.
         """
         session = LOG_SESSION.get() or '-'
         scheme = _uri_scheme(uri)
@@ -416,14 +442,34 @@ class SonosSpeaker:
         self._stream_generation += 1
         generation = self._stream_generation
         play_started = self._clock()
+        answer: dict = {}
+        answered = threading.Event()
+
+        def send_play() -> None:
+            ack = 'error'
+            try:
+                coordinator.play(timeout=self._start_timeout())
+                ack = 'ok'
+            except Exception as exc:
+                answer['error'] = exc
+                ack = 'timeout' if _is_read_timeout(exc) else 'error'
+            finally:
+                answered.set()
+                (LOG.info if ack == 'ok' else LOG.warning)(
+                    'sonos_step session=%s step=play_ack source=%s scheme=%s status=%s '
+                    'duration_ms=%d', session, source, scheme, ack,
+                    _ms(self._clock() - play_started))
+
         status = 'error'
         try:
-            coordinator.play(timeout=PLAY_ACK_TIMEOUT)
-            status = 'ok'
-        except Exception as exc:
-            if not _is_read_timeout(exc):
-                raise
-            status = 'pending'
+            self._spawn(send_play)
+            if answered.wait(PLAY_FAULT_WAIT):
+                error = answer.get('error')
+                if error is not None and not _is_read_timeout(error):
+                    raise error
+                status = 'ok' if error is None else 'pending'
+            else:
+                status = 'pending'
         finally:
             LOG.info('sonos_step session=%s step=play source=%s scheme=%s status=%s '
                      'duration_ms=%d', session, source, scheme, status,
@@ -494,11 +540,13 @@ class SonosSpeaker:
     def play_spotify(self, uri: str, title: str = '') -> None:
         """Queue and play a spotify:track/album/playlist URI through ShareLink."""
         coordinator = self.coordinator
-
-        index = self._call(f'adding {uri} to the queue', self._add_share_link,
-                           coordinator, uri, title, timeout=self._start_timeout())
-        self._call(f'playing {uri} from queue position {index}',
-                   coordinator.play_from_queue, index - 1)
+        kind = _spotify_kind(uri)
+        with timed_step('add_to_queue', self._clock, source='spotify', kind=kind):
+            index = self._call(f'adding {uri} to the queue', self._add_share_link,
+                               coordinator, uri, title, timeout=self._start_timeout())
+        with timed_step('play_from_queue', self._clock, source='spotify', kind=kind):
+            self._call(f'playing {uri} from queue position {index}',
+                       coordinator.play_from_queue, index - 1)
 
     @staticmethod
     def _add_share_link(coordinator, uri: str, title: str, *, timeout: float) -> int:
@@ -625,5 +673,6 @@ class SonosSpeaker:
 
     def enqueue_spotify(self, uri: str, title: str = '') -> int:
         """Append a Spotify item without changing the current transport state."""
-        return self._call(f'adding {uri} to the queue', self._add_share_link,
-                          self.coordinator, uri, title, timeout=self._start_timeout())
+        with timed_step('add_to_queue', self._clock, source='spotify', kind=_spotify_kind(uri)):
+            return self._call(f'adding {uri} to the queue', self._add_share_link,
+                              self.coordinator, uri, title, timeout=self._start_timeout())

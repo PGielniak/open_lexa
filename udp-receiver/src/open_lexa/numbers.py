@@ -70,3 +70,21 @@ def find_integers(text: str | None) -> list[int]:
                 index += 1
         found.append(value)
     return found
+
+
+def only_integer(text: str | None) -> int | None:
+    """The integer when ``text`` is nothing but one number ("25", "dwadzieścia pięć procent").
+
+    >>> only_integer('trzydzieści')
+    30
+    >>> only_integer('trzydzieści na kuchni') is None
+    True
+    """
+    words = phonetic(text).split()
+    if words and words[-1].startswith('procent'):
+        words = words[:-1]
+    if not words or any(not re.fullmatch(r'\d{1,3}(?:procent\w*)?', word) and word not in _WORDS
+                        for word in words):
+        return None
+    found = find_integers(' '.join(words))
+    return found[0] if len(found) == 1 else None

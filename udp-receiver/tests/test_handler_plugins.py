@@ -511,11 +511,12 @@ def test_tunein_matching_and_play_uri(monkeypatch):
     assert 'F00092020s15990' in played[0][1] and 'Radio &lt;Zet&gt;' in played[0][1]
     # Sonos resolves the TuneIn station during SetAVTransportURI, which can take
     # longer than the 5 s default: both requests get the stream-start timeout.
-    # Play is only waited on briefly: the stream buffers after it is accepted.
+    # Play runs on a thread with the same timeout (the command waits only briefly),
+    # so the connection is not dropped while the stream buffers.
     assert played[0][2] == {'timeout': 20.0}
-    assert played[1] == ('play', {'timeout': 3.0})
+    assert played[1] == ('play', {'timeout': 20.0})
     assert played[2] == ('x-sonosapi-stream:s1', '<DIDL/>', {'timeout': 20.0})
-    assert played[3] == ('play', {'timeout': 3.0})
+    assert played[3] == ('play', {'timeout': 20.0})
     # A playlist favorite cannot be set as the transport URI (UPnP 714): queue it.
     assert played[4] == ('clear',)
     assert played[5][0] == 'enqueue' and played[5][1]['EnqueuedURI'] == 'x-rincon-cpcontainer:abc'
@@ -551,17 +552,19 @@ def test_slow_tunein_resolution_is_not_cut_off_at_the_default_timeout(monkeypatc
     monkeypatch.setattr(soco.config, 'REQUEST_TIMEOUT', 5.0)
     device = soco.SoCo('192.168.0.2')
     speaker = SonosSpeaker('192.168.0.2')
+    speaker.watch_stream_start = False  # no GetTransportInfo polls in ``sent``
+    speaker._spawn = lambda target, *args: target(*args)  # Play inline, deterministic
     monkeypatch.setattr(SonosSpeaker, 'coordinator', property(lambda self: device))
 
     speaker.play_tunein('s15990', 'Radio ZET')
     speaker.play_favorite_item({'uri': 'x-sonosapi-stream:s1', 'meta': '<DIDL/>'})
-    # Play times out after 3 s while the stream buffers: still started, not failed.
-    assert sent == [('SetAVTransportURI', 20.0), ('Play', 3.0)] * 2
+    # Play keeps the stream-start timeout too (it runs on a thread): no cut-off.
+    assert sent == [('SetAVTransportURI', 20.0), ('Play', 20.0)] * 2
 
     monkeypatch.setattr(speaker, 'timeout', 1)  # the configured command timeout
     sent.clear()
     speaker.play_tunein('s15990', 'Radio ZET')
-    assert sent == [('SetAVTransportURI', 20.0), ('Play', 3.0)]
+    assert sent == [('SetAVTransportURI', 20.0), ('Play', 20.0)]
 
     def unreachable(self):
         raise OSError('No route to host')

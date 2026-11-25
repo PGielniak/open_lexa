@@ -94,6 +94,13 @@
     <div style="flex:0 1 160px"><label for="llm_decision_threshold">Próg pewności (0–1)</label>
       <input type="text" id="llm_decision_threshold" name="decision_threshold" value="{{ llm.decision_threshold }}"></div>
   </div>
+  <div class="row" style="margin-top:10px">
+    <div style="flex:0 0 auto">
+      <label class="inline"><input type="radio" name="fast_path" value="on"{% if llm.fast_path != 'off' %} checked{% endif %}> Szybka ścieżka: proste komendy bez modelu</label>
+      <label class="inline"><input type="radio" name="fast_path" value="off"{% if llm.fast_path == 'off' %} checked{% endif %}> Wszystko przez model</label>
+    </div>
+  </div>
+  <p class="muted" style="font-size:13px">Szybka ścieżka rozpoznaje stałe frazy („stop”, „pauza”, „następny”, „głośność na 20”, „ciszej”) bez zapytania do modelu (~1 s szybciej); działa tylko, gdy cała wypowiedź jest taką frazą.</p>
   <p class="muted" style="font-size:13px">Decisions API (tylko <span class="mono">api.openai.com</span>) wybiera narzędzie i argumenty z zamkniętej listy (np. stacje) jednym szybkim zapytaniem; model powyżej uzupełnia wtedy tylko argumenty tekstowe (np. wyszukiwanie Spotify). Poniżej progu pewności odbiornik odpowiada „nie zrozumiałam”. Tryb porównania wykonuje decyzję Chat Completions i tylko loguje decyzję Decisions (<span class="mono">decision_shadow</span>).</p>
   <p class="muted" style="font-size:13px; margin-bottom:0">Ustawienia LLM trafiają do <span class="mono">_config/llm.json</span> na udziale SMB (klucz API tylko przy włączonym trybie odbiornika), skąd czyta je odbiornik — ten sam klucz, bez drugiego wpisania w <span class="mono">.env</span>. <span class="mono">--llm-mode</span> odbiornika ma pierwszeństwo nad plikiem.</p>
   <div style="margin-top:10px; display:flex; gap:8px; align-items:center">

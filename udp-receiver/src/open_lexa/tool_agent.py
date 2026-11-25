@@ -12,6 +12,10 @@ the tool's JSON Schema, announced and dispatched:
 
 ``shadow`` executes the ``chat`` decision and runs ``decisions`` alongside it in
 a background thread, logging whether both agree (``decision_shadow``).
+
+Before either, :mod:`fast_path` recognises fixed transport/volume phrases
+("stop", "głośność na 20") when the LLM settings enable it (``source=fast``,
+no model call, no shadow request).
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ from typing import Any, Mapping
 
 from jsonschema import Draft202012Validator
 
+from . import fast_path
 from .announce import FAILED, NOT_UNDERSTOOD, order as announce_order
 from .handlers.base import ANNOUNCEMENT, AnnouncementGate
 from .metrics import endpoint_host, record_usage
@@ -475,7 +480,10 @@ def _decide(text, tools, llm, session) -> Decision:
 
 def process(text, llm, dispatcher, *, session=None, stem=None, announce=None,
             receive_started=None):
-    """Decide on at most one MCP tool call and run it. Never falls back to regex.
+    """Decide on at most one MCP tool call and run it.
+
+    Fixed phrases go through :func:`fast_path.match` when ``llm.fast_path`` is
+    set; everything else is decided by the model, never by regex.
 
     ``announce(key, session=...)`` is called with the tool name after the call
     was validated (before, while or after it runs, see
@@ -499,9 +507,13 @@ def process(text, llm, dispatcher, *, session=None, stem=None, announce=None,
     LOG.info('mcp_discovery session=%s tools=%d duration_ms=%d', session or '-',
              len(tools), round((time.monotonic() - discovery_started) * 1000))
     by_name = {tool.name: tool for tool in tools}
-    _stat(llm, 'calls', increment=1)
+    fast = fast_path.match(text, by_name) if getattr(llm, 'fast_path', False) else None
+    if fast is not None:
+        _stat(llm, 'fast_path_hits', increment=1)
+    else:
+        _stat(llm, 'calls', increment=1)
     shadow_future, shadow_meta = None, {}
-    if getattr(llm, 'decider', 'chat') == 'shadow' and tools:
+    if fast is None and getattr(llm, 'decider', 'chat') == 'shadow' and tools:
         shadow_future = _SHADOW.submit(decide_decisions, text, tools, llm, session)
     decision = None
 
@@ -515,7 +527,10 @@ def process(text, llm, dispatcher, *, session=None, stem=None, announce=None,
         return result
 
     try:
-        decision = _decide(text, tools, llm, session)
+        if fast is not None:
+            decision = Decision(fast[0], fast[1], source='fast', duration_ms=0)
+        else:
+            decision = _decide(text, tools, llm, session)
         # One line per decision, labelled by path, for the Grafana comparison.
         LOG.info('agent_decision session=%s source=%s tool=%s duration_ms=%d', session or '-',
                  decision.source, decision.tool or 'none', decision.duration_ms or 0)

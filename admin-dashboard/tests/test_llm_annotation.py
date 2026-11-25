@@ -44,6 +44,14 @@ def test_llm_decider_settings_published_and_validated(tmp_path):
         assert payload['decider'] == 'shadow' and payload['decision_model'] == 'gpt-6-luna'
         assert payload['decision_threshold'] == '0.75'
         assert 'value="shadow" checked' in client.get('/settings', headers=AUTH).text
+        assert payload['fast_path'] == 'on'  # default
+        client.post('/settings/llm', headers=AUTH, data={
+            'url': 'https://api.openai.com/v1', 'model': 'gpt-4o-mini', 'api_key': 'secret',
+            'receiver_mode': 'always', 'decider': 'shadow', 'fast_path': 'off'})
+        app.state.worker.export()
+        payload = json.loads((archive / '_config' / 'llm.json').read_text())
+        assert payload['fast_path'] == 'off'
+        assert 'name="fast_path" value="off" checked' in client.get('/settings', headers=AUTH).text
 
 
 def test_connection_test_checks_decisions_endpoint():

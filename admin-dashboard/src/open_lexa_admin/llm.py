@@ -3,11 +3,12 @@ from __future__ import annotations
 
 from urllib.parse import urlparse
 
-from open_lexa.llm import DECIDERS, DECISIONS_HOST
+from open_lexa.llm import DECIDERS, DECISIONS_HOST, FAST_PATH_VALUES
 
 LLM_DEFAULTS = {'url': 'https://api.openai.com/v1', 'model': 'gpt-4o-mini',
                 'api_key': '', 'timeout': '60', 'receiver_mode': 'off',
-                'decider': 'chat', 'decision_model': 'gpt-6-luna', 'decision_threshold': '0.6'}
+                'decider': 'chat', 'decision_model': 'gpt-6-luna', 'decision_threshold': '0.6',
+                'fast_path': 'on'}
 RECEIVER_MODES = ('off', 'fallback', 'always')
 
 
@@ -32,7 +33,7 @@ def validate_llm(raw: dict) -> dict:
         settings['timeout'] = str(int(max(5.0, min(600.0, float(settings['timeout'] or 60)))))
     except ValueError as exc:
         raise LLMConfigError('timeout musi być liczbą') from exc
-    for key in ('decider', 'decision_model', 'decision_threshold'):  # newer, optional fields
+    for key in ('decider', 'decision_model', 'decision_threshold', 'fast_path'):  # newer, optional
         settings[key] = settings[key] or LLM_DEFAULTS[key]
     settings['decider'] = settings['decider'].lower()
     if settings['decider'] not in DECIDERS:
@@ -49,6 +50,9 @@ def validate_llm(raw: dict) -> dict:
     if not 0.0 <= threshold <= 1.0:
         raise LLMConfigError('próg pewności musi być w zakresie 0–1')
     settings['decision_threshold'] = str(threshold)
+    settings['fast_path'] = settings['fast_path'].lower()
+    if settings['fast_path'] not in FAST_PATH_VALUES:
+        raise LLMConfigError('niepoprawne ustawienie szybkiej ścieżki')
     return settings
 
 
@@ -57,7 +61,8 @@ def publish_payload(settings: dict) -> dict:
     payload = {'mode': settings['receiver_mode'], 'url': settings['url'],
                'model': settings['model'], 'timeout': settings['timeout'],
                'decider': settings['decider'], 'decision_model': settings['decision_model'],
-               'decision_threshold': settings['decision_threshold']}
+               'decision_threshold': settings['decision_threshold'],
+               'fast_path': settings['fast_path']}
     if settings['receiver_mode'] != 'off':
         payload['api_key'] = settings['api_key']
     return payload
