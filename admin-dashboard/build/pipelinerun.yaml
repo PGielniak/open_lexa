@@ -35,4 +35,4 @@ spec:
       emptyDir: {}
   params:
     - name: image
-      value: ghcr.io/pgielniak/open-lexa-admin:sharelink-20261122
+      value: ghcr.io/pgielniak/open-lexa-admin:fastpath-20261125

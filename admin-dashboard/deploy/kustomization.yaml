@@ -12,6 +12,6 @@ resources:
 images:
   - name: open-lexa-admin
     newName: ghcr.io/pgielniak/open-lexa-admin
-    newTag: sharelink-20261122
-    # Built by Tekton PipelineRun open-lexa-admin-build-lmd79.
-    digest: sha256:ea01cec1d56b66283bd3c6ff7dbff560492e5f1d623c5007c8d57f188f48761b
+    newTag: fastpath-20261125
+    # Built by Tekton PipelineRun open-lexa-admin-build-nztt4.
+    digest: sha256:139a0f9f612e866909faf4a6b7eb1f668405f52d6dce44b27916e35e24056b44

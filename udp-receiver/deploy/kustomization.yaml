@@ -12,7 +12,7 @@ resources:
 images:
   - name: open-lexa
     newName: ghcr.io/pgielniak/open-lexa
-    newTag: sharetimeout-20261124
-    # Built by Tekton PipelineRun open-lexa-receiver-build-7z52c.
+    newTag: fastpath-20261125
+    # Built by Tekton PipelineRun open-lexa-receiver-build-mdv5v.
     # Pinning the digest keeps rollouts reproducible even if the tag moves.
-    digest: sha256:75092b81f2ef2210348a68576669050f5661e65da2f118c9c0cf2a65ded06f79
+    digest: sha256:eeac9a5064b54d8999ad9748d3469876e4a6a3cf49306f252f0563ea9878e4d7
