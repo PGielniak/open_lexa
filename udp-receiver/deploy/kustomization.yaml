@@ -12,7 +12,7 @@ resources:
 images:
   - name: open-lexa
     newName: ghcr.io/pgielniak/open-lexa
-    newTag: fastpath-20261125
-    # Built by Tekton PipelineRun open-lexa-receiver-build-mdv5v.
+    newTag: nodecisions-20261125
+    # Built by Tekton PipelineRun open-lexa-receiver-build-pz8vl.
     # Pinning the digest keeps rollouts reproducible even if the tag moves.
-    digest: sha256:eeac9a5064b54d8999ad9748d3469876e4a6a3cf49306f252f0563ea9878e4d7
+    digest: sha256:5c70226c9703922f1aa47ccfdee08c7166b3c460bfccce01dfdcaec82b0b41f0

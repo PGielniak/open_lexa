@@ -35,4 +35,4 @@ spec:
       emptyDir: {}
   params:
     - name: image
-      value: ghcr.io/pgielniak/open-lexa:fastpath-20261125
+      value: ghcr.io/pgielniak/open-lexa:nodecisions-20261125
