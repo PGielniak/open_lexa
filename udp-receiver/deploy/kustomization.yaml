@@ -12,7 +12,7 @@ resources:
 images:
   - name: open-lexa
     newName: ghcr.io/pgielniak/open-lexa
-    newTag: nodecisions-20261125
-    # Built by Tekton PipelineRun open-lexa-receiver-build-pz8vl.
+    newTag: devicetelemetry-20261127
+    # Built by Tekton PipelineRun open-lexa-receiver-build-gbxft.
     # Pinning the digest keeps rollouts reproducible even if the tag moves.
-    digest: sha256:5c70226c9703922f1aa47ccfdee08c7166b3c460bfccce01dfdcaec82b0b41f0
+    digest: sha256:baeaa0ec15252907152ca0a14f70b64dd03db8b43a41f4b392f796de15bdbf3b
