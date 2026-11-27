@@ -35,6 +35,9 @@ size_t wake_size = 0, wake_used = 0;
 Resampler *resampler = nullptr;
 IPAddress receiver;
 uint8_t token[16];
+// Telemetry counters since boot (OLT1 packet, docs/UDP.md).
+std::atomic<uint32_t> wakes{0}, uploads_ok{0}, uploads_failed{0}, no_speech{0},
+    capture_errors{0}, wifi_disconnects{0}, last_upload_ms{0};
 float previous_input = 0, previous_output = 0;
 
 void fatal(const char *reason) {
@@ -129,6 +132,7 @@ int16_t removeDC(int16_t sample) {
 void command() {
   busy = true;
   requested = false;
+  ++wakes;
   const uint32_t triggered = millis();
   Serial.println("Alexa / serial trigger -> beep");
   // Only a cheap reset here: recreating WakeNet (resetAudioHistory) is slow and
@@ -169,12 +173,14 @@ void command() {
     }
   }
   if (beeping) AudioBoard::muteDac(true);
-  if (!valid || !done) Serial.println("Audio read/recording timeout; recording discarded.");
-  else if (!capture.hasSpeech()) Serial.println("No speech detected; no API request.");
+  if (!valid || !done) { ++capture_errors; Serial.println("Audio read/recording timeout; recording discarded."); }
+  else if (!capture.hasSpeech()) { ++no_speech; Serial.println("No speech detected; no API request."); }
   else {
     const size_t start = capture.start(), count = capture.end() - start;
     Serial.printf("Sending %u PCM bytes...\n", unsigned(count * 2));
-    upload(recording + start, count);
+    const uint32_t upload_started = millis();
+    if (upload(recording + start, count)) ++uploads_ok; else ++uploads_failed;
+    last_upload_ms = millis() - upload_started;
   }
   resetAudioHistory();
   busy = false;
@@ -365,8 +371,10 @@ void init_wifi() {
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
   WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
-    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED)
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      ++wifi_disconnects;
       Serial.printf("Wi-Fi disconnected: reason=%u\n", unsigned(info.wifi_sta_disconnected.reason));
+    }
   });
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 }
@@ -379,6 +387,38 @@ void start_audio_task() {
   */
   if (xTaskCreatePinnedToCore(audioTask, "lexa_audio", 16384, nullptr, 3, nullptr, 1) != pdPASS)
     fatal("Cannot start audio task.");
+}
+void sendTelemetry() {
+  /*
+  Fire-and-forget OLT1 status datagram (76 bytes, network byte order) for the
+  receiver's open_lexa_device_* Prometheus metrics. Layout must match
+  udp-receiver/src/open_lexa/device.py. No ACK and no retry: a lost packet
+  only delays the next sample by TELEMETRY_INTERVAL_MS.
+  */
+  static WiFiUDP udp;
+  static bool started = false;
+  if (!started) started = udp.begin(0);
+  if (!started) return;
+  uint8_t p[76];
+  memcpy(p, "OLT1", 4); memcpy(p + 4, token, 16);
+  p[20] = 1;  // version
+  put32(p + 21, millis() / 1000);
+  p[25] = uint8_t(int8_t(WiFi.RSSI()));
+  p[26] = uint8_t(WiFi.channel());
+  p[27] = uint8_t(esp_reset_reason());
+  const uint32_t values[11] = {
+    uint32_t(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+    uint32_t(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)),
+    uint32_t(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+    audio_stack_free.load(), wakes.load(), uploads_ok.load(), uploads_failed.load(),
+    no_speech.load(), capture_errors.load(), wifi_disconnects.load(), last_upload_ms.load()};
+  for (unsigned i = 0; i < 11; ++i) put32(p + 28 + i * 4, values[i]);
+  const IPAddress ip = WiFi.localIP();
+  for (unsigned i = 0; i < 4; ++i) p[72 + i] = ip[i];
+  if (udp.beginPacket(receiver, UDP_PORT)) {
+    udp.write(p, sizeof(p));
+    udp.endPacket();
+  }
 }
 }// namespace
 
@@ -409,6 +449,14 @@ void appLoop() {
     retry_at = millis();
     Serial.println("Waiting for Wi-Fi; check Config.h. Retrying...");
     WiFi.reconnect();
+  }
+  // First sample right after (re)connecting, then every 30 s. Skipped while a
+  // command is being captured/uploaded so it never competes with the upload.
+  static uint32_t telemetry_at = 0;
+  constexpr uint32_t TELEMETRY_INTERVAL_MS = 30000;
+  if (connected && !busy.load() && (!was_connected || millis() - telemetry_at >= TELEMETRY_INTERVAL_MS)) {
+    telemetry_at = millis();
+    sendTelemetry();
   }
   was_connected = connected;
   while (Serial.available()) {

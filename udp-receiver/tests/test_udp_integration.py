@@ -9,6 +9,7 @@ import sys
 import time
 import wave
 
+from open_lexa.device import Telemetry, telemetry_packet
 from open_lexa.protocol import ACK, CHUNK, MAX_BYTES, packet
 
 
@@ -29,6 +30,8 @@ def test_cli_receives_full_length_recording_and_deduplicates_final_ack(tmp_path)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
             client.connect(('127.0.0.1', port))
             client.settimeout(2)
+            # Telemetry shares the port; it must be ignored by the recording path, never ACKed.
+            client.send(telemetry_packet(token, Telemetry('10.0.0.2', *[0] * 15)))
             for seq in range((len(pcm) + CHUNK - 1) // CHUNK):
                 data = packet(token, 123, pcm, seq)
                 client.send(data)

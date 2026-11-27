@@ -44,6 +44,28 @@ The receiver serves Prometheus metrics at `GET /metrics` on the health port
   `Europe/Warsaw`). Up to 60 s of usage can be lost if the pod is killed
   without a clean shutdown.
 
+### Device telemetry
+
+The ESP32 sends an `OLT1` status datagram every 30 s (layout in
+[UDP.md](UDP.md)). The receiver keeps the latest packet per device and serves
+it on the same `/metrics`, labelled with `device` (the IPv4 the device reports):
+
+- `open_lexa_device_up` – 1 if a packet arrived in the last 90 s; the device
+  disappears from `/metrics` after an hour of silence.
+- `open_lexa_device_last_seen_timestamp_seconds`, `open_lexa_device_uptime_seconds`
+- `open_lexa_device_info{reset_reason}` – `esp_reset_reason()` of the current
+  boot (`poweron`, `sw`, `panic`, `task_wdt`, `brownout`, …).
+- `open_lexa_device_wifi_rssi_dbm`, `open_lexa_device_wifi_channel`
+- `open_lexa_device_heap_free_bytes`, `open_lexa_device_heap_min_free_bytes`,
+  `open_lexa_device_psram_free_bytes`, `open_lexa_device_audio_stack_free_bytes`
+- Counters since device boot (`rate()`/`increase()` handle the reset on reboot):
+  `open_lexa_device_wakes_total`, `open_lexa_device_uploads_total{result="ok"|"failed"}`,
+  `open_lexa_device_no_speech_total`, `open_lexa_device_capture_errors_total`,
+  `open_lexa_device_wifi_disconnects_total`
+- `open_lexa_device_last_upload_seconds` – duration of the last recording upload.
+
+After a receiver restart the values return with the next packet (≤ 30 s).
+
 Not counted: OpenAI TTS for announcements (the response has no usage), the
 admin's LLM connection test, and Whisper models billed by duration.
 
@@ -69,6 +91,9 @@ stage latencies other than tool selection have no p50/p95 panels yet. The token
 section shows today's and this month's cloud tokens, day-to-date and
 month-to-date curves, daily bars and tokens per API/model (see *Token usage
 metrics*); it stays empty until a receiver image with `/metrics` is deployed.
+The **Urządzenie ESP32** row shows whether the device is online, uptime, the
+last reset reason, Wi-Fi RSSI, memory, activity counters and upload duration
+(see *Device telemetry*).
 This component does not modify application deployments.
 
 The **Wybór narzędzia** section shows how an MCP tool is chosen (see

@@ -21,6 +21,7 @@ from .store import create_store
 from .announce import FAILED, Announcer, ClipCache, OpenAITTS, start_clip_server
 from .archive import Archive, create_archive
 from .audio import wav_bytes
+from .device import DEVICES, MAGIC as TELEMETRY_MAGIC, parse_telemetry
 from .handlers import CONFIG_PATH as HANDLERS_CONFIG_PATH, Dispatcher, validate_config
 from .llm import MODES as LLM_MODES, LLMConfigError, create_llm, create_llm_from_file
 from .llm import SETTINGS_PATH as LLM_SETTINGS_PATH
@@ -577,6 +578,12 @@ def main():
                         LOG.warning('Discarded %d incomplete recording(s)', expired)
                     continue
                 if args.device_ip and peer[0] != args.device_ip:
+                    continue
+                if data[:4] == TELEMETRY_MAGIC:
+                    # Fire-and-forget device status; never ACKed or archived.
+                    status = parse_telemetry(data, token)
+                    if status is not None:
+                        DEVICES.update(status)
                     continue
                 ack = receiver.feed(data, peer, time.monotonic(), deliver)
                 if ack:
