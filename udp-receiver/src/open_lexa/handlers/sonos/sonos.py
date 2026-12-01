@@ -14,7 +14,10 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from xml.sax.saxutils import escape
+from ...metrics import SONOS_STEP_SECONDS
+from opentelemetry import trace
 
+TRACER = trace.get_tracer('open_lexa.sonos')
 LOG = logging.getLogger('open_lexa.handlers.sonos')
 
 # Session id of the command being handled, for ``sonos_step`` timing lines.
@@ -111,13 +114,17 @@ def timed_step(step: str, clock=time.monotonic, **fields):
     """Log one ``sonos_step`` line: ``status=ok|error`` and the block's duration."""
     started = clock()
     status = 'error'
-    try:
-        yield
-        status = 'ok'
-    finally:
-        extra = ''.join(f' {key}={value}' for key, value in fields.items())
-        LOG.info('sonos_step session=%s step=%s%s status=%s duration_ms=%d',
-                 LOG_SESSION.get() or '-', step, extra, status, _ms(clock() - started))
+    with TRACER.start_as_current_span(f'sonos.{step}'):
+        try:
+            yield
+            status = 'ok'
+        finally:
+            elapsed = clock() - started
+            SONOS_STEP_SECONDS.labels(step=step, status=status).observe(elapsed)   # elapsed is in seconds
+            extra = ''.join(f' {key}={value}' for key, value in fields.items())
+            LOG.info('sonos_step session=%s step=%s%s status=%s duration_ms=%d',
+                    LOG_SESSION.get() or '-', step, extra, status, _ms(clock() - started))
+            
 
 
 def _spotify_kind(uri: str) -> str:

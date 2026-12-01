@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, generate_latest, Histogram
 from prometheus_client.core import GaugeMetricFamily
 
 
@@ -37,6 +37,12 @@ KEEP_DAYS = 400
 
 TOKENS = Counter('open_lexa_llm_tokens', 'Tokens reported in model API responses',
                  ['api', 'model', 'endpoint', 'location', 'type'])
+SONOS_STEP_SECONDS = Histogram(
+    'open_lexa_sonos_step_duration_seconds',          # prefix + base unit (Lesson 1)
+    'Duration of one Sonos command step',
+    ['step', 'status'],                                # bounded: ~10 steps × ok/error
+    buckets=(.05, .1, .25, .5, 1, 2.5, 5, 10, 20),     # +Inf is added automatically
+)
 
 
 def endpoint_host(url) -> str:
