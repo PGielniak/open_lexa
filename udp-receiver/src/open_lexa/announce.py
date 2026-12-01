@@ -1,25 +1,14 @@
-"""Spoken confirmations on the Sonos speaker around an MCP tool call.
+"""Confirmation clips: synthesis, caching and HTTP serving for the speaker.
 
-After the LLM picks a tool the receiver plays a short phrase such as "Okej,
-uruchamiam Spotify" (see :func:`order` for whether it plays before, during or
-after the tool); when the LLM picks no
-tool it plays "Sorry, nie zrozumiałam", and when the request or the tool
-fails it plays "Przepraszam, coś poszło nie tak" (the ``failed`` phrase may
-contain ``{error}``, replaced by the error message). Phrases are synthesised once with an
-OpenAI-compatible TTS endpoint, cached in memory and on the archive under
-``_clips/`` and served over HTTP, because Sonos only plays URLs it fetches
-itself. Configuration lives in the ``sonos.announce`` section of
-``_config/handlers.json``::
+The speaker-owning handler (Sonos, see ``handlers/sonos/confirm.py``) decides
+what to say and when; this module only turns a phrase into a clip. Phrases are
+synthesised once with an OpenAI-compatible TTS endpoint, cached in memory and
+on the archive under ``_clips/`` and served over HTTP, because Sonos only plays
+URLs it fetches itself.
 
-    {"sonos": {"enabled": true, "speaker_ip": "192.168.1.42",
-               "announce": {"enabled": true,
-                            "base_url": "http://192.168.1.10:8081",
-                            "model": "gpt-4o-mini-tts", "voice": "nova",
-                            "phrases": {"play_spotify": "Okej, uruchamiam Spotify"}}}}
-
-An empty phrase disables the announcement for that tool. Announcements never
-raise: a missing clip or an unreachable speaker only logs a warning and the
-tool still runs.
+Tool phrases come with each tool (``MCPTool.confirmation``); the two that
+belong to no tool are here: ``not_understood`` (no tool chosen) and ``failed``
+(the request or the tool failed; may contain ``{error}``).
 """
 from __future__ import annotations
 
@@ -52,66 +41,13 @@ MAX_CLIP_SECONDS = 10.0
 TTS_TIMEOUT = 5.0
 FAILURE_BACKOFF = 300.0
 
-# (key, admin label, default phrase); keys are MCP tool names plus NOT_UNDERSTOOD
-# and FAILED.
-PHRASES: tuple[tuple[str, str, str], ...] = (
-    ('play_music', 'Domyślna playlista', 'Okej, włączam muzykę.'),
-    ('play_spotify', 'Spotify', 'Okej, uruchamiam Spotify.'),
-    ('queue_spotify', 'Dodanie do kolejki', 'Okej, dodaję do kolejki.'),
-    ('play_radio', 'Wybrane radio', 'Okej, włączam radio.'),
-    ('play_default_radio', 'Domyślne radio', 'Okej, włączam radio.'),
-    ('play_random_radio', 'Losowe radio', 'Okej, losuję stację.'),
-    ('stop', 'Stop', 'Zatrzymuję.'),
-    ('pause', 'Pauza', 'Pauza.'),
-    ('resume', 'Wznowienie', 'Wznawiam.'),
-    ('next_track', 'Następny utwór', 'Następny utwór.'),
-    ('previous_track', 'Poprzedni utwór', 'Poprzedni utwór.'),
-    ('volume_up', 'Głośniej', 'Głośniej.'),
-    ('volume_down', 'Ciszej', 'Ciszej.'),
-    ('volume_set', 'Ustaw głośność', 'Ustawiam głośność.'),
+# (key, admin label, default phrase) for the confirmations that belong to no tool.
+GENERIC_PHRASES: tuple[tuple[str, str, str], ...] = (
     (NOT_UNDERSTOOD, 'Nie zrozumiano polecenia', 'Sorry, nie zrozumiałam.'),
     (FAILED, 'Błąd (może zawierać {error})', 'Przepraszam, coś poszło nie tak, spróbuj ponownie.'),
 )
-DEFAULT_PHRASES = {key: text for key, _, text in PHRASES}
-
-# The tool starts new playback anyway: restoring the old source first would
-# only add seconds and a blip of the previous music.
-REPLACES_PLAYBACK = frozenset({'play_music', 'play_spotify', 'play_radio',
-                               'play_default_radio', 'play_random_radio'})
-# The music should stop at once: the tool runs first, then the clip ('park': a
-# local queue is put back, a radio stream only on resume, see SonosSpeaker._park).
-STOPS_PLAYBACK = frozenset({'stop', 'pause'})
-# Run before the clip so the clip's snapshot/restore keeps the change (a
-# volume or track change made while the clip plays would be restored away).
-ACTION_FIRST = STOPS_PLAYBACK | frozenset({'volume_up', 'volume_down', 'volume_set',
-                                           'next_track', 'previous_track'})
 
 CLIP_NAME = re.compile(r'[0-9a-f]{24}\.mp3')
-
-
-def restore_mode(key: str) -> str:
-    """'none', 'park' or 'full': what to do with the previous playback after the clip."""
-    if key in REPLACES_PLAYBACK:
-        return 'none'
-    if key in STOPS_PLAYBACK:
-        return 'park'
-    return 'full'
-
-
-def order(key: str, *, overlaps: bool = False) -> str:
-    """When the confirmation for tool ``key`` plays relative to the tool itself.
-
-    ``'after'``: the tool runs first (stop, pause, volume, next/previous).
-    ``'overlap'``: the clip plays while the tool does its lookups; the handler
-    (``overlaps``, see ``MCPServer.overlaps_announcement``) waits for the clip
-    to end before it starts the new playback. ``'before'``: clip, then tool
-    (resume, queue_spotify, unknown and remote tools).
-    """
-    if key in ACTION_FIRST:
-        return 'after'
-    if key in REPLACES_PLAYBACK and overlaps:
-        return 'overlap'
-    return 'before'
 
 
 def error_phrase(template: str, error: str | None) -> str:
@@ -124,9 +60,17 @@ def error_phrase(template: str, error: str | None) -> str:
     return ' '.join(template.replace(ERROR_PLACEHOLDER, detail).split())
 
 
-def phrases_from(raw) -> dict[str, str]:
-    """Defaults overlaid with stored phrases; an explicit empty string disables one."""
-    phrases = dict(DEFAULT_PHRASES)
+def confirmation_phrases(handlers) -> list[tuple[str, str, str]]:
+    """(key, admin label, default phrase): every tool confirmation of ``handlers``
+    plus the generic ones, in a stable order for the admin form."""
+    rows = [(tool.name, tool.label or tool.name, tool.confirmation)
+            for handler in handlers for tool in handler.list_tools() if tool.confirmation]
+    return rows + list(GENERIC_PHRASES)
+
+
+def phrases_from(raw, defaults: Mapping[str, str]) -> dict[str, str]:
+    """``defaults`` overlaid with stored phrases; an explicit empty string disables one."""
+    phrases = dict(defaults)
     if isinstance(raw, Mapping):
         for key, value in raw.items():
             if isinstance(key, str):
@@ -308,73 +252,3 @@ def start_clip_server(cache: ClipCache, port: int, host: str = '0.0.0.0') -> Thr
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, name='clips', daemon=True).start()
     return server
-
-
-class Announcer:
-    """Play the phrase for a tool (or NOT_UNDERSTOOD/FAILED) on the configured Sonos speaker."""
-
-    def __init__(self, clips: ClipCache, speaker_factory=None):
-        self.clips = clips
-        if speaker_factory is None:
-            from .handlers.sonos.sonos import SonosSpeaker
-            speaker_factory = SonosSpeaker
-        self.speaker_factory = speaker_factory
-        self.enabled = False
-        self.speaker = None
-        self.base_url = ''
-        self.model = DEFAULT_MODEL
-        self.voice = DEFAULT_VOICE
-        self.phrases: dict[str, str] = dict(DEFAULT_PHRASES)
-
-    def configure(self, sonos: Mapping | None) -> None:
-        """Apply the ``sonos`` section of ``_config/handlers.json``."""
-        sonos = sonos if isinstance(sonos, Mapping) else {}
-        section = sonos.get('announce') if isinstance(sonos.get('announce'), Mapping) else {}
-        ip = str(sonos.get('speaker_ip') or '').strip()
-        self.base_url = str(section.get('base_url') or '').strip().rstrip('/')
-        self.model = str(section.get('model') or '').strip() or DEFAULT_MODEL
-        self.voice = str(section.get('voice') or '').strip() or DEFAULT_VOICE
-        self.phrases = phrases_from(section.get('phrases'))
-        self.enabled = bool(sonos.get('enabled') and section.get('enabled') and ip)
-        if self.enabled and not self.base_url.startswith(('http://', 'https://')):
-            LOG.error('Announcements disabled: sonos.announce.base_url must be the '
-                      'http:// address the speaker can reach')
-            self.enabled = False
-        self.speaker = None
-        if not self.enabled:
-            LOG.info('Announcements disabled')
-            return
-        try:
-            timeout = max(1.0, min(60.0, float(sonos.get('timeout') or 5)))
-        except (TypeError, ValueError):
-            timeout = 5.0
-        self.speaker = self.speaker_factory(ip, timeout=timeout)
-        LOG.info('Announcements enabled: speaker=%s base_url=%s model=%s voice=%s',
-                 ip, self.base_url, self.model, self.voice)
-        self.clips.prefetch([text for text in self.phrases.values()
-                             if text and ERROR_PLACEHOLDER not in text],
-                            self.model, self.voice)
-
-    def __call__(self, key: str, *, session: str | None = None,
-                 error: str | None = None) -> bool:
-        """Play the phrase for ``key``; True when a clip played. Never raises.
-
-        ``error`` fills an ``{error}`` placeholder in the phrase (FAILED).
-        """
-        if not self.enabled or self.speaker is None:
-            return False
-        template = self.phrases.get(key) or ''
-        text = error_phrase(template, error)
-        if not text:
-            return False
-        try:
-            name = self.clips.get(text, self.model, self.voice,
-                                  persist=ERROR_PLACEHOLDER not in template)
-            played = self.speaker.play_clip(f'{self.base_url}/clips/{name}', text,
-                                            after=restore_mode(key),
-                                            max_seconds=MAX_CLIP_SECONDS)
-        except Exception as exc:
-            LOG.warning('announce_failed session=%s key=%s error=%s', session or '-', key, exc)
-            return False
-        LOG.info('announce session=%s key=%s played=%s', session or '-', key, played)
-        return bool(played)

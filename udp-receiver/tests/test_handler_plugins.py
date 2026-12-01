@@ -1,47 +1,44 @@
-"""NLU entities and command-plugin isolation, no network/hardware needed."""
+"""Tool dispatch and handler isolation, no network/hardware needed."""
 import json
 from pathlib import Path
-
 from types import SimpleNamespace
+
 from open_lexa.handlers import Dispatcher, discover, validate_config
-from open_lexa.handlers.base import CommandHandler, HandlerResult
+from open_lexa.handlers.base import HandlerResult, MCPServer, MCPTool
 from open_lexa.store import DirStore
 from open_lexa.watch import JsonWatcher
 
 
-class Good(CommandHandler):
+class Good(MCPServer):
     id = 'good'
-    intents = frozenset({'play_spotify'})
+    tools = (MCPTool('play_spotify', 'Spotify'),)
 
     def handle(self, request):
-        return HandlerResult.handled(f"Gram {request.entities['search_query']}")
+        return HandlerResult.handled(f"Gram {request.arguments['search_query']}")
 
 
-class Bad(CommandHandler):
+class Bad(MCPServer):
     id = 'bad'
-    intents = frozenset({'stop'})
+    tools = (MCPTool('stop', 'Stop'),)
 
     def handle(self, request):
         raise RuntimeError('device is offline')
 
 
-def Decision(command, reply, *, intent, entities=()):
-    return SimpleNamespace(command=command, reply=reply, intent=intent,
-                           entities=entities, entities_dict=dict(entities))
-
-
 def test_dispatcher_plugs_enables_and_isolates_failures():
     dispatcher = Dispatcher([Good(), Bad()])
-    decision = Decision('play_spotify', 'play_spotify', intent='play_spotify',
-                        entities=(('search_query', 'Chill'),))
-    assert dispatcher.dispatch(decision) is None
+    arguments = {'search_query': 'Chill'}
+    assert dispatcher.dispatch('play_spotify', arguments) is None
     dispatcher.apply_config({'good': {'enabled': True}, 'bad': {'enabled': True}})
-    assert dispatcher.dispatch(decision)['response'] == 'Gram Chill'
-    failure = dispatcher.dispatch(Decision('stop', 'stop', intent='stop'))
+    played = dispatcher.dispatch('play_spotify', arguments)
+    assert played['response'] == 'Gram Chill'
+    assert played['handler'] == 'good' and played['tool'] == 'play_spotify'
+    assert 'intent' not in played and 'server' not in played
+    failure = dispatcher.dispatch('stop', {})
     assert failure['status'] == 'failed' and 'offline' in failure['error']
     assert dispatcher.summary()['bad']['failures'] == 1
     dispatcher.apply_config({'bad': {'enabled': False}})
-    assert dispatcher.dispatch(Decision('stop', 'stop', intent='stop')) is None
+    assert dispatcher.dispatch('stop', {}) is None
     assert 'sonos' in {handler.id for handler in discover()}
     assert Dispatcher().summary()['sonos']['enabled'] is False
 
@@ -67,7 +64,7 @@ def test_sonos_error_includes_traceback_and_result_reason(caplog):
     dispatcher.apply_config({'sonos': {'enabled': True, 'speaker_ip': '192.168.1.2',
                                        'default_favorite': 'test'}})
     caplog.set_level(logging.INFO)
-    result = dispatcher.dispatch(Decision('play_spotify', '', intent='play_spotify'), session='abc123')
+    result = dispatcher.dispatch('play_spotify', {}, session='abc123')
     assert result['status'] == 'failed' and result['error'] == 'playing favorite failed'
     record = next(r for r in caplog.records if 'sonos_tool_error' in r.message)
     assert record.exc_info is not None
@@ -80,9 +77,9 @@ def test_sonos_error_includes_traceback_and_result_reason(caplog):
 def test_skipped_result_logs_reason_without_traceback(caplog):
     import logging
 
-    class Skipped(CommandHandler):
+    class Skipped(MCPServer):
         id = 'skipped'
-        intents = frozenset({'play'})
+        tools = (MCPTool('play', 'Play'),)
 
         def handle(self, request):
             return HandlerResult.skipped('no default favorite configured')
@@ -90,7 +87,7 @@ def test_skipped_result_logs_reason_without_traceback(caplog):
     dispatcher = Dispatcher([Skipped()])
     dispatcher.apply_config({'skipped': {'enabled': True}})
     caplog.set_level(logging.INFO)
-    dispatcher.dispatch(Decision('play', '', intent='play'), session='abc')
+    dispatcher.dispatch('play', {}, session='abc')
     record = next(r for r in caplog.records if 'mcp_result' in r.message)
     assert record.exc_info is None
     assert 'status=skipped' in record.message and 'no default favorite configured' in record.message
@@ -573,23 +570,15 @@ def test_slow_tunein_resolution_is_not_cut_off_at_the_default_timeout(monkeypatc
         speaker.play_tunein('s15990', 'Radio ZET')
 
 
-def test_sonos_playback_waits_for_the_announcement_after_the_lookup():
-    from open_lexa.handlers.base import ANNOUNCEMENT, AnnouncementGate, CommandRequest
+def test_sonos_playback_waits_for_the_clip_after_the_lookup():
+    from open_lexa.handlers.base import CommandRequest
 
     handler, calls = _radio_handler(
         favorites=[{'title': 'Trójka', 'uri': 'x-rincon-mp3radio:http://x', 'meta': ''}],
         stations={'RMF FM': [{'id': 's1217', 'title': 'RMF FM'}]})
-
-    class Gate(AnnouncementGate):
-        def wait(self, timeout=None):
-            calls.append(('wait',))
-    assert handler.overlaps_announcement is True
-    token = ANNOUNCEMENT.set(Gate())
-    try:
-        assert handler.handle(CommandRequest('play_radio', {'station': 'RMF FM'})).status == 'handled'
-        assert handler.handle(CommandRequest('play_radio', {'station': 'Trójka'})).status == 'handled'
-    finally:
-        ANNOUNCEMENT.reset(token)
+    handler.confirmations.wait_clip = lambda: calls.append(('wait',))
+    assert handler.handle(CommandRequest('play_radio', {'station': 'RMF FM'})).status == 'handled'
+    assert handler.handle(CommandRequest('play_radio', {'station': 'Trójka'})).status == 'handled'
     assert calls == [('search', 'RMF FM'), ('wait',), ('tunein', 's1217', 'RMF FM'),
                      ('wait',), ('favorite', 'Trójka')]
 

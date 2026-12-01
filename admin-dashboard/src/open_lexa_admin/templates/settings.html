@@ -195,7 +195,7 @@
     <tbody>
     {% for p in plugins %}
     <tr><td class="mono">{{ p.id }}</td><td>{{ p.version }}</td>
-        <td>{% for i in p.intents %}<span class="chip">{{ i }}</span> {% endfor %}</td>
+        <td>{% for i in p.tools %}<span class="chip">{{ i }}</span> {% endfor %}</td>
         <td><form method="post" action="/settings/handlers/{{ p.id }}">
           <label class="inline"><input type="checkbox" name="enabled" value="1"{% if p.enabled %} checked{% endif %} onchange="this.form.submit()"> {{ 'tak' if p.enabled else 'nie' }}</label>
         </form></td></tr>

@@ -103,6 +103,7 @@ def test_sonos_announcement_settings_round_trip(tmp_path):
         assert announce['phrases']['play_spotify'] == 'Jasne, włączam Spotify'
         assert announce['phrases']['pause'] == ''
         assert announce['phrases']['not_understood'] == 'Sorry, nie zrozumiałam.'
+        assert len(announce['phrases']) == 16  # 14 Sonos tools + not_understood + failed
         # Sonos switched off: the disabled fieldset submits nothing, settings survive.
         client.post('/settings/sonos', headers=AUTH, data={})
         conn = db.connect(app.state.worker.db_path)

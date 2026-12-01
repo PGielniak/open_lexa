@@ -1,13 +1,9 @@
 """MCP (Model Context Protocol) server and client contract for command handlers."""
 from __future__ import annotations
 
-from contextvars import ContextVar
-from dataclasses import dataclass, field
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from dataclasses import dataclass, field, replace
 import json
 import logging
-import threading
-import time
 import urllib.error
 import urllib.request
 from typing import Any, Callable, Mapping
@@ -29,43 +25,6 @@ EMPTY_SCHEMA: dict[str, Any] = {
     'additionalProperties': False,
 }
 
-# Upper bound for a tool waiting on the confirmation clip. The announcer is
-# bounded on its own (TTS 5 s, clip start 20 s, clip 10 s); this only guards
-# against a hung speaker call, so it must not be shorter than that.
-ANNOUNCEMENT_WAIT_MAX = 60.0
-
-
-class AnnouncementGate:
-    """Opened by the tool agent when the confirmation clip has finished playing."""
-
-    def __init__(self) -> None:
-        self.done = threading.Event()
-        self.waited = 0.0  # seconds the tool spent blocked in :func:`wait_for_announcement`
-
-    def wait(self, timeout: float = ANNOUNCEMENT_WAIT_MAX) -> None:
-        started = time.monotonic()
-        if not self.done.wait(timeout):
-            LOG.warning('announcement_wait_timeout seconds=%.1f', timeout)
-        self.waited += time.monotonic() - started
-
-
-# Set by the tool agent around ``dispatch`` while the confirmation clip plays
-# on the speaker the tool is about to use (``handle`` runs in the same thread).
-ANNOUNCEMENT: ContextVar[AnnouncementGate | None] = ContextVar('announcement', default=None)
-
-
-def wait_for_announcement() -> None:
-    """Block until the confirmation clip has finished; no-op when none is playing.
-
-    Handlers with ``overlaps_announcement = True`` call this right before they
-    change what the speaker plays, so their slow lookups (favorites, TuneIn,
-    Spotify search) run while the clip is still playing.
-    """
-    gate = ANNOUNCEMENT.get()
-    if gate is not None:
-        gate.wait()
-
-
 @dataclass(frozen=True)
 class MCPTool:
     """One tool exposed by an MCP server with its description and JSON Schema."""
@@ -74,6 +33,13 @@ class MCPTool:
     description: str
     input_schema: Mapping[str, Any] = field(default_factory=lambda: dict(EMPTY_SCHEMA))
     server_id: str = ''
+    # Confirmation: the default phrase spoken around a call (empty = none), its
+    # label in the admin, and its announcement order: 'before' the tool runs,
+    # 'overlap' (the handler waits for the clip before it changes playback) or
+    # 'after' it returned. Remote tools only ever get 'before'.
+    confirmation: str = ''
+    label: str = ''
+    order: str = 'before'
 
     def to_mcp(self) -> dict[str, Any]:
         """Standard MCP ``tools/list`` entry."""
@@ -99,41 +65,16 @@ class MCPTool:
 class CommandRequest:
     """One MCP tool call request for a handler.
 
-    ``tool`` is the MCP tool name and ``arguments`` are the LLM-provided
-    parameters (e.g. ``{'query': 'drum and bass', 'level': 20}``). ``intent``
-    and ``entities`` remain available as aliases.
+    ``tool`` is the MCP tool name and ``arguments`` are the validated
+    parameters (e.g. ``{'query': 'drum and bass', 'level': 20}``).
     """
 
     tool: str
     arguments: Mapping[str, Any] = field(default_factory=dict)
     text: str | None = None
-    score: float | None = None
     source: str | None = None
     stem: str | None = None
     session: str | None = None
-
-    def __init__(self, tool: str | None = None, arguments: Mapping[str, Any] | None = None, *,
-                 intent: str | None = None, entities: Mapping[str, Any] | None = None,
-                 text: str | None = None, score: float | None = None,
-                 source: str | None = None, stem: str | None = None,
-                 session: str | None = None) -> None:
-        resolved_tool = tool if tool is not None else (intent or '')
-        resolved_args = dict(arguments if arguments is not None else (entities or {}))
-        object.__setattr__(self, 'tool', resolved_tool)
-        object.__setattr__(self, 'arguments', resolved_args)
-        object.__setattr__(self, 'text', text)
-        object.__setattr__(self, 'score', score)
-        object.__setattr__(self, 'source', source)
-        object.__setattr__(self, 'stem', stem)
-        object.__setattr__(self, 'session', session)
-
-    @property
-    def intent(self) -> str:
-        return self.tool
-
-    @property
-    def entities(self) -> Mapping[str, Any]:
-        return self.arguments
 
 
 @dataclass(frozen=True)
@@ -202,35 +143,38 @@ class MCPServer:
 
     A handler is an MCP server that exposes ``tools`` (:class:`MCPTool` with
     descriptions and JSON schemas) and executes them via :meth:`call_tool` /
-    :meth:`handle`. It also speaks the MCP JSON-RPC 2.0 protocol directly via
-    :meth:`handle_mcp` (``initialize``, ``ping``, ``tools/list``, ``tools/call``).
+    :meth:`handle`.
     """
 
     id: str = ''
     version: str = '1'
     tools: tuple[MCPTool, ...] = ()
-    intents: frozenset[str] = frozenset()
     priority: int = 100  # lower wins when two servers expose the same tool name
-    # True when ``handle`` calls :func:`wait_for_announcement` before it starts
-    # playback, so the tool agent may run it while the confirmation clip plays.
-    overlaps_announcement: bool = False
+    # True for a server that owns the speaker: it plays every confirmation
+    # (:meth:`say`), including those for other servers' tools.
+    speaks: bool = False
 
     def __init__(self) -> None:
         self.config: dict = {}
         self.enabled: bool = False
 
-    def configure(self, config: Mapping) -> None:
-        """Store and validate one section of ``_config/handlers.json``."""
+    def configure(self, config: Mapping, *, clips=None) -> None:
+        """Store and validate one section of ``_config/handlers.json``.
+
+        ``clips`` (:class:`open_lexa.announce.ClipCache`) is for servers that speak.
+        """
         self.config = dict(config or {})
         self.enabled = bool(self.config.get('enabled'))
 
     def list_tools(self) -> list[MCPTool]:
         """Return MCP tools exposed by this server."""
-        if self.tools:
-            return [MCPTool(t.name, t.description, t.input_schema, server_id=self.id)
-                    for t in self.tools]
-        return [MCPTool(name=name, description=f'Execute {name}', server_id=self.id)
-                for name in sorted(self.intents)]
+        return [replace(t, server_id=self.id) for t in self.tools]
+
+    def say(self, key: str, *, error: str | None = None, session: str | None = None) -> bool:
+        """Play the confirmation for ``key`` (a tool name, ``not_understood`` or
+        ``failed``, whose ``{error}`` is filled from ``error``); True when a clip
+        played. Only servers with ``speaks`` do anything. Never raises."""
+        return False
 
     @property
     def tool_names(self) -> frozenset[str]:
@@ -247,60 +191,6 @@ class MCPServer:
     def handle(self, request: CommandRequest) -> HandlerResult:
         raise NotImplementedError
 
-    def handle_mcp(self, message: Mapping[str, Any]) -> dict[str, Any] | None:
-        """Process one MCP JSON-RPC 2.0 message; returns None for notifications."""
-        if not isinstance(message, Mapping) or message.get('jsonrpc') != '2.0':
-            return {'jsonrpc': '2.0', 'id': None,
-                    'error': {'code': -32600, 'message': 'Invalid Request'}}
-        method = str(message.get('method') or '')
-        req_id = message.get('id')
-        if 'id' not in message:
-            # Notification (e.g. notifications/initialized).
-            return None
-        params = message.get('params') if isinstance(message.get('params'), Mapping) else {}
-        if method == 'initialize':
-            return {
-                'jsonrpc': '2.0',
-                'id': req_id,
-                'result': {
-                    'protocolVersion': MCP_PROTOCOL_VERSION,
-                    'capabilities': {'tools': {'listChanged': False}},
-                    'serverInfo': {'name': self.id or 'open-lexa-handler',
-                                   'version': self.version},
-                },
-            }
-        if method == 'ping':
-            return {'jsonrpc': '2.0', 'id': req_id, 'result': {}}
-        if method == 'tools/list':
-            return {
-                'jsonrpc': '2.0',
-                'id': req_id,
-                'result': {'tools': [tool.to_mcp() for tool in self.list_tools()]},
-            }
-        if method == 'tools/call':
-            name = str(params.get('name') or '').strip()
-            arguments = params.get('arguments')
-            if not isinstance(arguments, Mapping):
-                arguments = {}
-            known = {tool.name for tool in self.list_tools()}
-            if not name or name not in known:
-                return {
-                    'jsonrpc': '2.0',
-                    'id': req_id,
-                    'error': {'code': -32602, 'message': f'Unknown tool: {name!r}'},
-                }
-            try:
-                result = self.call_tool(name, arguments)
-            except Exception as exc:
-                LOG.exception('mcp_server_error server=%s tool=%s', self.id, name)
-                result = HandlerResult.failed(str(exc))
-            return {'jsonrpc': '2.0', 'id': req_id, 'result': result.to_mcp()}
-        return {
-            'jsonrpc': '2.0',
-            'id': req_id,
-            'error': {'code': -32601, 'message': f'Method not found: {method}'},
-        }
-
     def status(self) -> Mapping:
         """Short, secret-free state for the health endpoint / admin UI."""
         return {'enabled': self.enabled, 'tools': [t.name for t in self.list_tools()]}
@@ -312,9 +202,6 @@ class MCPServer:
     def close(self) -> None:
         """Release resources; may be called more than once."""
 
-
-# Backwards-compatible alias used by plugins and tests.
-CommandHandler = MCPServer
 
 
 def _parse_sse_json(raw: str) -> dict[str, Any]:
@@ -348,7 +235,7 @@ class RemoteMCPServer(MCPServer):
         if config is not None:
             self.configure(config)
 
-    def configure(self, config: Mapping) -> None:
+    def configure(self, config: Mapping, *, clips=None) -> None:
         super().configure(config)
         self.url = str(self.config.get('url') or '').strip()
         self.api_key = str(self.config.get('api_key') or '').strip()
@@ -511,33 +398,3 @@ class RemoteMCPServer(MCPServer):
             'tools': [{'name': t.name, 'description': t.description} for t in tools],
         }
 
-
-def serve_mcp_http(server: MCPServer, host: str = '127.0.0.1', port: int = 0) -> ThreadingHTTPServer:
-    """Expose any local :class:`MCPServer` over Streamable HTTP (JSON-RPC 2.0)."""
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            try:
-                length = int(self.headers.get('Content-Length') or 0)
-                message = json.loads(self.rfile.read(length).decode('utf-8'))
-            except Exception:
-                self.send_error(400, 'Invalid JSON')
-                return
-            reply = server.handle_mcp(message)
-            if reply is None:
-                self.send_response(202)
-                self.end_headers()
-                return
-            body = json.dumps(reply, ensure_ascii=False).encode('utf-8')
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Length', str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format, *args):  # noqa: A002
-            pass
-
-    httpd = ThreadingHTTPServer((host, port), Handler)
-    httpd.daemon_threads = True
-    return httpd

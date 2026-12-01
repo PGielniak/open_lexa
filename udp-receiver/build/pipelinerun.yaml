@@ -35,4 +35,4 @@ spec:
       emptyDir: {}
   params:
     - name: image
-      value: ghcr.io/pgielniak/open-lexa:devicetelemetry-20261127
+      value: ghcr.io/pgielniak/open-lexa:confirmations-20261201

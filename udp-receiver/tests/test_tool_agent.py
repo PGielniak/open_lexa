@@ -59,11 +59,13 @@ def test_request_timing_stops_at_tool_return(monkeypatch, caplog, status):
     dispatcher = Dispatcher([server])
     dispatcher.apply_config({'test': {'enabled': True}})
 
-    def announce(*args, **kwargs):
+    def say(*args, **kwargs):
         clock.now += 2  # Included before dispatch, excluded after a failed tool
+        return True
+    dispatcher.say = say
 
     caplog.set_level(logging.INFO)
-    result = process('test', llm(), dispatcher, session='abc', announce=announce,
+    result = process('test', llm(), dispatcher, session='abc',
                      receive_started=90.0)  # Includes receive + queue + STT time
     assert result['status'] == status
     timings = [r.getMessage() for r in caplog.records
@@ -94,8 +96,19 @@ def test_remote_mcp_protocol_discovery_and_call():
     methods = []
 
     def transport(url, message, headers, timeout):
+        """A minimal MCP server on the far side of the remote adapter."""
         methods.append(message['method'])
-        return local.handle_mcp(message), {'mcp-session-id': 'test-session'}
+        if 'id' not in message:  # notification
+            return None, {'mcp-session-id': 'test-session'}
+        params = message.get('params') or {}
+        result = {
+            'initialize': lambda: {'protocolVersion': '2025-03-26', 'capabilities': {},
+                                   'serverInfo': {'name': 'local', 'version': '1'}},
+            'tools/list': lambda: {'tools': [t.to_mcp() for t in local.list_tools()]},
+            'tools/call': lambda: local.call_tool(params['name'], params['arguments']).to_mcp(),
+        }[message['method']]()
+        return {'jsonrpc': '2.0', 'id': message['id'], 'result': result}, \
+            {'mcp-session-id': 'test-session'}
 
     remote = RemoteMCPServer('remote', transport=transport)
     remote.configure({'enabled': True, 'url': 'http://localhost/mcp'})

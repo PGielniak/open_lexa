@@ -23,10 +23,11 @@ import json
 import logging
 import pkgutil
 import time
+from dataclasses import replace
 from typing import Any, Mapping
 
-from .base import (CommandHandler, CommandRequest, HandlerConfigError, HandlerResult,
-                   MCPServer, MCPTool, RemoteMCPServer, STATUSES, serve_mcp_http)
+from .base import (CommandRequest, HandlerConfigError, HandlerResult,
+                   MCPServer, MCPTool, RemoteMCPServer, STATUSES)
 
 LOG = logging.getLogger('open_lexa.handlers')
 
@@ -48,9 +49,9 @@ def _log_arguments(value):
 
 CONFIG_PATH = '_config/handlers.json'
 
-__all__ = ['CONFIG_PATH', 'CommandHandler', 'CommandRequest', 'Dispatcher',
+__all__ = ['CONFIG_PATH', 'CommandRequest', 'Dispatcher',
            'HandlerConfigError', 'HandlerResult', 'MCPServer', 'MCPTool',
-           'RemoteMCPServer', 'STATUSES', 'discover', 'serve_mcp_http', 'validate_config']
+           'RemoteMCPServer', 'STATUSES', 'discover', 'validate_config']
 
 
 def validate_config(config: object) -> dict:
@@ -119,8 +120,9 @@ class Dispatcher:
     deterministically.
     """
 
-    def __init__(self, handlers: list[MCPServer] | None = None):
+    def __init__(self, handlers: list[MCPServer] | None = None, *, clips=None):
         local = discover() if handlers is None else handlers
+        self.clips = clips  # ClipCache for servers that speak confirmations
         self.local_handlers: dict[str, MCPServer] = {h.id: h for h in local}
         self.remote_handlers: dict[str, RemoteMCPServer] = {}
         self.handlers: dict[str, MCPServer] = dict(self.local_handlers)
@@ -154,12 +156,12 @@ class Dispatcher:
                        else config.get(handler_id))
             if not isinstance(section, dict) or not section.get('enabled'):
                 try:
-                    handler.configure({})
+                    handler.configure({}, clips=self.clips)
                 except Exception:
                     LOG.exception('Disabling MCP server %s failed', handler_id)
                 continue
             try:
-                handler.configure(section)
+                handler.configure(section, clips=self.clips)
             except (HandlerConfigError, ValueError) as exc:
                 LOG.error('MCP server %s disabled: %s', handler_id, exc)
                 handler.enabled = False
@@ -186,8 +188,7 @@ class Dispatcher:
                                 routes[tool.name].id, handler.id)
                     continue
                 routes[tool.name] = handler
-                tools[tool.name] = MCPTool(tool.name, tool.description, tool.input_schema,
-                                           server_id=handler.id)
+                tools[tool.name] = replace(tool, server_id=handler.id)
         self.routes = routes
         self.tools = tools
 
@@ -200,29 +201,33 @@ class Dispatcher:
                     self._rebuild_routes()
         return list(self.tools.values())
 
-    def dispatch(self, decision, *, text: str | None = None, stem: str | None = None,
+    def dispatch(self, tool_name: str | None, arguments: Mapping[str, Any] | None = None, *,
+                 source: str | None = None, text: str | None = None, stem: str | None = None,
                  session: str | None = None) -> dict | None:
-        """Execute an LLM-selected MCP tool; returns archive-ready metadata or None."""
-        tool_name = (getattr(decision, 'tool', None)
-                     or getattr(decision, 'command', None)
-                     or getattr(decision, 'intent', None))
-        if not tool_name or not getattr(decision, 'command', tool_name):
+        """Execute one chosen MCP tool; returns archive-ready metadata, or None when
+        no enabled server exposes ``tool_name``."""
+        if not tool_name:
             return None
         handler = self.routes.get(tool_name)
         if handler is None:
             return None
-        raw_args = (getattr(decision, 'arguments_dict', None)
-                    or getattr(decision, 'arguments', None)
-                    or getattr(decision, 'entities_dict', None)
-                    or dict(getattr(decision, 'entities', {}) or {}))
-        arguments = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+        arguments = dict(arguments) if isinstance(arguments, Mapping) else {}
+        # The confirmation must not hold up the action (see MCPTool.order):
+        # 'before' plays here, 'after' in confirm(), 'overlap' inside the handler.
+        order = self.tools[tool_name].order
+        if order != 'overlap':
+            waited = 0.0
+            if order != 'after':
+                started = time.monotonic()
+                self.say(tool_name, session=session)
+                waited = time.monotonic() - started
+            LOG.info('announce_wait session=%s tool=%s order=%s duration_ms=%d',
+                     session or '-', tool_name, order, round(waited * 1000))
         LOG.info('mcp_call session=%s server=%s tool=%s arguments=%s', session or '-',
                  handler.id, tool_name, json.dumps(_log_arguments(arguments), ensure_ascii=False,
                                                     separators=(',', ':'), default=str))
         request = CommandRequest(tool=tool_name, arguments=arguments, text=text,
-                                 score=getattr(decision, 'score', None),
-                                 source=getattr(decision, 'source', None),
-                                 stem=stem, session=session)
+                                 source=source, stem=stem, session=session)
         started = time.monotonic()
         try:
             result = handler.handle(request)
@@ -241,9 +246,7 @@ class Dispatcher:
                 self.failures[handler.id] = self.failures.get(handler.id, 0) + 1
         meta: dict = {
             'handler': handler.id,
-            'server': handler.id,
             'tool': tool_name,
-            'intent': tool_name,
             'arguments': arguments,
             'status': result.status,
             'response': result.response,
@@ -261,6 +264,36 @@ class Dispatcher:
                         json.dumps(result.error or 'no error detail', ensure_ascii=False))
         return meta
 
+    def say(self, key: str, *, error: str | None = None, session: str | None = None) -> bool:
+        """Play a confirmation on the enabled server that owns the speaker, if any.
+
+        ``key`` is a tool name, ``not_understood`` or ``failed`` (with ``error``).
+        Never raises; True when a clip played.
+        """
+        speakers = sorted((h for hid, h in self.handlers.items()
+                           if hid in self.enabled and h.speaks),
+                          key=lambda h: (h.priority, h.id))
+        if not speakers:
+            return False
+        try:
+            return bool(speakers[0].say(key, error=error, session=session))
+        except Exception:
+            LOG.warning('announce_error session=%s key=%s', session or '-', key, exc_info=True)
+            return False
+
+    def confirm(self, execution: Mapping[str, Any], *, session: str | None = None) -> None:
+        """The confirmation due once a dispatched tool returned (time it before this).
+
+        A tool that did not succeed says only ``failed``; a handled 'after' tool
+        (stop, volume, ...) now says its own phrase.
+        """
+        name = execution.get('tool')
+        if execution.get('status') != 'handled':
+            self.say('failed', session=session,
+                     error=execution.get('error') or f"tool {name} {execution.get('status')}")
+        elif name in self.tools and self.tools[name].order == 'after':
+            self.say(name, session=session)
+
     def summary(self) -> dict:
         result: dict[str, dict] = {}
         for handler_id, handler in self.handlers.items():
@@ -268,7 +301,6 @@ class Dispatcher:
             result[handler_id] = {
                 'enabled': handler_id in self.enabled,
                 'tools': tool_names,
-                'intents': tool_names,
                 'failures': self.failures.get(handler_id, 0),
                 'status': self._safe_status(handler),
             }

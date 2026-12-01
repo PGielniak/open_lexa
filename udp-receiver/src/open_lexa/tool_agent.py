@@ -12,15 +12,13 @@ from __future__ import annotations
 
 import json
 import logging
-import threading
 import time
 from dataclasses import dataclass, field
 
 from jsonschema import Draft202012Validator
 
 from . import fast_path
-from .announce import FAILED, NOT_UNDERSTOOD, order as announce_order
-from .handlers.base import ANNOUNCEMENT, AnnouncementGate
+from .announce import FAILED, NOT_UNDERSTOOD
 from .metrics import endpoint_host, record_usage
 
 LOG = logging.getLogger('open_lexa.tool_agent')
@@ -39,10 +37,6 @@ class Decision:
     reply: str | None = None
     duration_ms: int | None = None
 
-    @property
-    def command(self) -> str | None:  # Dispatcher.dispatch reads ``command``
-        return self.tool
-
     def meta(self) -> dict:
         meta = {'source': self.source, 'tool': self.tool}
         if self.duration_ms is not None:
@@ -50,66 +44,10 @@ class Decision:
         return meta
 
 
-def _announce(announce, key, session, error=None):
-    """Spoken confirmation or error; announcer failures never block the tool."""
-    if announce is None:
-        return
-    try:
-        if error is None:
-            announce(key, session=session)
-        else:
-            announce(key, session=session, error=error)
-    except Exception:
-        LOG.warning('announce_error session=%s key=%s', session or '-', key, exc_info=True)
-
-
-def _dispatch_announced(announce, dispatcher, decision, *, text, session, stem):
-    """Run the tool with its confirmation clip; returns ``(execution, finished, mode)``.
-
-    The clip must not hold up the action (see :func:`announce.order`):
-
-    * ``after``: the tool runs first; :func:`process` plays the clip only when
-      it was handled (a failed stop says only FAILED).
-    * ``overlap``: the clip plays on a thread while the handler resolves the
-      station/favorite/Spotify item; the handler waits on the gate (opened when
-      the clip has ended) before it changes playback, so the clip is never cut
-      and the stream start does not race the clip.
-    * ``before``: clip, then tool, as before.
-
-    ``finished`` is the monotonic time the dispatch completed. An overlapping clip
-    is always joined before returning, so it never overlaps a FAILED clip or
-    the next command.
-    """
-    name = decision.tool
-    handler = (getattr(dispatcher, 'routes', None) or {}).get(name)
-    mode = announce_order(name, overlaps=bool(getattr(handler, 'overlaps_announcement', False)))
-    waited = 0.0
-    thread = None
-    if mode == 'before':
-        started = time.monotonic()
-        _announce(announce, name, session)
-        waited = time.monotonic() - started
-    gate = AnnouncementGate()
-    if mode == 'overlap' and announce is not None:
-        def play():
-            try:
-                _announce(announce, name, session)
-            finally:
-                gate.done.set()
-        thread = threading.Thread(target=play, name='announce', daemon=True)
-        thread.start()
-    token = ANNOUNCEMENT.set(gate if thread is not None else None)
-    try:
-        execution = dispatcher.dispatch(decision, text=text, session=session, stem=stem)
-    finally:
-        finished = time.monotonic()
-        ANNOUNCEMENT.reset(token)
-        if thread is not None:
-            thread.join()
-            waited = gate.waited
-    LOG.info('announce_wait session=%s tool=%s order=%s duration_ms=%d',
-             session or '-', name, mode, round(waited * 1000))
-    return execution, finished, mode
+def _say(dispatcher, key, session, error=None):
+    """Spoken confirmation or error; a failing speaker never blocks the tool."""
+    if dispatcher is not None:
+        dispatcher.say(key, session=session, error=error)
 
 
 def _stat(llm, key, value=None, increment=0):
@@ -160,18 +98,16 @@ def decide_chat(text, tools, llm, session=None) -> Decision:
     return Decision(calls[0].function.name, arguments, source='llm', duration_ms=duration)
 
 
-def process(text, llm, dispatcher, *, session=None, stem=None, announce=None,
-            receive_started=None):
+def process(text, llm, dispatcher, *, session=None, stem=None, receive_started=None):
     """Decide on at most one MCP tool call and run it.
 
     Fixed phrases go through :func:`fast_path.match` when ``llm.fast_path`` is
     set; everything else is decided by the model, never by regex.
 
-    ``announce(key, session=...)`` is called with the tool name after the call
-    was validated (before, while or after it runs, see
-    :func:`_dispatch_announced`), with ``'not_understood'`` when no tool was
-    chosen, and with ``'failed'`` (plus ``error=``) when the decision, the tool
-    call validation or the tool itself failed or was skipped.
+    The dispatcher plays the tool's confirmation (before, while or after it
+    runs, see ``MCPTool.order``); ``'not_understood'`` plays when no tool was
+    chosen and ``'failed'`` when the decision, the tool call validation or the
+    tool itself failed or was skipped.
 
     ``receive_started`` is the monotonic time of the first accepted UDP packet.
     Log end-to-end latency only when a tool dispatch completes, before any
@@ -182,7 +118,7 @@ def process(text, llm, dispatcher, *, session=None, stem=None, announce=None,
         return {'status': 'empty', 'executions': []}
     if llm is None:
         LOG.warning('agent_result session=%s status=unavailable', session or '-')
-        _announce(announce, FAILED, session, error='LLM is not configured')
+        _say(dispatcher, FAILED, session, error='LLM is not configured')
         return {'status': 'unavailable', 'error': 'LLM is not configured', 'executions': []}
     discovery_started = time.monotonic()
     tools = dispatcher.list_tools() if dispatcher else []
@@ -206,7 +142,7 @@ def process(text, llm, dispatcher, *, session=None, stem=None, announce=None,
         if decision.tool is None:
             LOG.info('agent_result session=%s status=no_tool source=%s', session or '-',
                      decision.source)
-            _announce(announce, NOT_UNDERSTOOD, session)
+            _say(dispatcher, NOT_UNDERSTOOD, session)
             return {'status': 'no_tool', 'reply': decision.reply, 'decision': meta,
                     'executions': []}
         name, arguments = decision.tool, decision.arguments
@@ -216,23 +152,21 @@ def process(text, llm, dispatcher, *, session=None, stem=None, announce=None,
             raise ValueError('tool arguments must be an object')
         Draft202012Validator.check_schema(dict(by_name[name].input_schema))
         Draft202012Validator(dict(by_name[name].input_schema)).validate(arguments)
-        execution, tool_finished, mode = _dispatch_announced(
-            announce, dispatcher, decision, text=text, session=session, stem=stem)
+        execution = dispatcher.dispatch(decision.tool, decision.arguments,
+                                        source=decision.source, text=text,
+                                        session=session, stem=stem)
+        tool_finished = time.monotonic()
         if execution is None:
             raise ValueError(f'MCP tool {name!r} is no longer available')
         if receive_started is not None:
             LOG.info('request_tool_total session=%s tool=%s status=%s duration_ms=%d',
                      session or '-', name, execution['status'],
                      round(max(0, tool_finished - receive_started) * 1000))
-        if execution['status'] != 'handled':
-            _announce(announce, FAILED, session,
-                      error=execution.get('error') or f"tool {name} {execution['status']}")
-        elif mode == 'after':
-            _announce(announce, name, session)
+        dispatcher.confirm(execution, session=session)
         return {'status': execution['status'], 'decision': meta,
                 'executions': [execution]}
     except Exception as exc:
         _stat(llm, 'failures', increment=1)
         LOG.exception('agent_result session=%s status=failed', session or '-')
-        _announce(announce, FAILED, session, error=str(exc))
+        _say(dispatcher, FAILED, session, error=str(exc))
         return {'status': 'failed', 'error': str(exc)[:500], 'executions': []}

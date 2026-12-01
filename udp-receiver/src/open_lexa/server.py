@@ -18,7 +18,7 @@ from opentelemetry import context as otel_context, trace
 from dotenv import load_dotenv
 
 from .store import create_store
-from .announce import FAILED, Announcer, ClipCache, OpenAITTS, start_clip_server
+from .announce import FAILED, ClipCache, OpenAITTS, start_clip_server
 from .archive import Archive, create_archive
 from .audio import wav_bytes
 from .device import DEVICES, MAGIC as TELEMETRY_MAGIC, parse_telemetry
@@ -206,8 +206,7 @@ def worker(jobs: queue.Queue, transcriber: Transcriber | None, language: str,
            archive: Archive | None = None, settings: SettingsWatcher | None = None,
            llm_client=None, dispatcher: Dispatcher | None = None,
            handlers_config: JsonWatcher | None = None,
-           llm_config: JsonWatcher | None = None,
-           announcer: Announcer | None = None) -> None:
+           llm_config: JsonWatcher | None = None) -> None:
     writer = ArchiveWriter(archive, state) if archive is not None else None
     applied = 0  # settings.version the current transcriber was built from; 0 = environment
     applied_handlers = 0
@@ -261,12 +260,6 @@ def worker(jobs: queue.Queue, transcriber: Transcriber | None, language: str,
                 applied_handlers = handlers_config.version
                 dispatcher.apply_config(handlers_config.data)
                 state.handlers = dispatcher.summary()
-                if announcer is not None:
-                    try:
-                        announcer.configure((handlers_config.data or {}).get('sonos'))
-                    except Exception:
-                        LOG.exception('Announcement settings rejected; announcements off')
-                        announcer.enabled = False
             if llm_config is not None and llm_config.version != applied_llm:
                 applied_llm = llm_config.version
                 # Same contract as the STT settings file: invalid keeps the
@@ -329,7 +322,6 @@ def worker(jobs: queue.Queue, transcriber: Transcriber | None, language: str,
                     with tracer.start_as_current_span('llm'):
                         agent_meta = process_tools(text, llm_client, dispatcher,
                                                    session=session, stem=stem,
-                                                   announce=announcer,
                                                    receive_started=recording.receive_started)
                 finally:
                     LOG.info('agent_total session=%s duration_ms=%d', session,
@@ -356,11 +348,9 @@ def worker(jobs: queue.Queue, transcriber: Transcriber | None, language: str,
             if span is not None:
                 span.set_status(trace.Status(trace.StatusCode.ERROR))
             LOG.exception('Recording processing failed (session %08x)', recording.session)
-            if announcer is not None:
-                try:  # e.g. every STT backend failed: say so instead of staying silent
-                    announcer(FAILED, session=session, error=str(exc))
-                except Exception:
-                    LOG.warning('announce_error session=%s key=%s', session, FAILED, exc_info=True)
+            if dispatcher is not None:
+                # e.g. every STT backend failed: say so instead of staying silent
+                dispatcher.say(FAILED, session=session, error=str(exc))
         finally:
             if processing_started is not None:
                 LOG.info('processing_total session=%s status=%s duration_ms=%d', session,
@@ -484,16 +474,15 @@ def main():
             llm_client = create_llm(mode=args.llm_mode)
         except LLMConfigError as exc:
             parser.error(str(exc))
-    dispatcher = handlers_config = announcer = clips = None
+    dispatcher = handlers_config = clips = None
     if not args.dry_run:
-        dispatcher = Dispatcher()
         if archive is not None and settings_seconds > 0:
             handlers_config = JsonWatcher(create_store(), HANDLERS_CONFIG_PATH,
                                           interval=settings_seconds, validate=validate_config)
         if handlers_config is not None and clip_port:
             # Clips are cached on the archive so a restart does not re-run TTS.
             clips = ClipCache(create_store(), OpenAITTS.from_env())
-            announcer = Announcer(clips)
+        dispatcher = Dispatcher(clips=clips)
     if archive is not None and settings_seconds > 0 and not args.backend and not args.model:
         settings = SettingsWatcher(create_store(), lambda: create_transcriber(backend),
                                    interval=settings_seconds)
@@ -547,7 +536,7 @@ def main():
             kwargs={'archive': archive, 'settings': settings,
                     'llm_client': llm_client,
                     'dispatcher': dispatcher, 'handlers_config': handlers_config,
-                    'llm_config': llm_config, 'announcer': announcer},
+                    'llm_config': llm_config},
             daemon=True, name='stt')
         thread.start()
         if settings is not None:
