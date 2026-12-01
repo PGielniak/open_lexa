@@ -79,16 +79,6 @@ class SonosError(RuntimeError):
     """Speaker unreachable, or Sonos refused the operation."""
 
 
-# Stop/pause confirmations play after the action (``play_clip(after='park')``).
-# When they replaced a stream (radio), the clip stays on the transport and the
-# stream is remembered here, reinstated only by a later resume
-# (:meth:`SonosSpeaker.play`). Keyed by speaker IP: the announcer and the
-# handler use separate SonosSpeaker objects. Lost on a receiver restart, in
-# which case resume has nothing to resume.
-_PARKED: dict[str, dict] = {}
-_PARKED_LOCK = threading.Lock()
-
-
 def _ms(seconds: float) -> int:
     return round(max(0.0, seconds) * 1000)
 
@@ -150,6 +140,13 @@ class SonosSpeaker:
         self._device = None
         self._favorites_cache: tuple[float, object] | None = None  # (fetched_at, raw result)
         self._stream_generation = 0
+        # Stop/pause confirmations play after the action (``play_clip(after='park')``).
+        # When they replaced a stream (radio), the clip stays on the transport and
+        # the stream is remembered here, reinstated only by a later resume
+        # (:meth:`play`). Lost on a receiver restart, in which case resume has
+        # nothing to resume.
+        self._parked: dict | None = None
+        self._parked_lock = threading.Lock()
 
     def _soco(self):
         if self._device is None:
@@ -208,8 +205,8 @@ class SonosSpeaker:
         """Resume playback; False when only a parked announcement clip is left to play."""
         def run() -> bool:
             coordinator = self.coordinator
-            with _PARKED_LOCK:
-                parked = _PARKED.pop(self.ip, None)
+            with self._parked_lock:
+                parked, self._parked = self._parked, None
             uri = str((coordinator.avTransport.GetMediaInfo([('InstanceID', 0)]) or {})
                       .get('CurrentURI') or '')
             if not CLIP_URI.search(uri):
@@ -623,7 +620,7 @@ class SonosSpeaker:
         and put back right after the clip (a few fast local calls), so the
         Sonos app, the play button and next/previous keep working. A stream is
         not restored: putting a TuneIn station back takes seconds, so it is
-        remembered in ``_PARKED`` and restarted only by a voice resume (the app
+        remembered in ``_parked`` and restarted only by a voice resume (the app
         or the play button would replay the clip instead).
         """
         media = coordinator.avTransport.GetMediaInfo([('InstanceID', 0)]) or {}
@@ -639,13 +636,13 @@ class SonosSpeaker:
             position = str(track.get('playlist_position') or '')
             return {'uri': uri, 'position': int(position) if position.isdigit() else 1,
                     'seek': str(track.get('position') or '')}
-        with _PARKED_LOCK:
+        with self._parked_lock:
             if CLIP_URI.search(uri):
                 # A second stop/pause: keep the stream remembered by the first one.
-                record = _PARKED.get(self.ip) or {'uri': '', 'meta': ''}
+                record = self._parked or {'uri': '', 'meta': ''}
             else:
                 record = {'uri': uri, 'meta': str(media.get('CurrentURIMetaData') or '')}
-            _PARKED[self.ip] = record
+            self._parked = record
         return record
 
     @staticmethod

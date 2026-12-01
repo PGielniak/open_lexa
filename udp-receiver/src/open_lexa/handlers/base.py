@@ -1,12 +1,9 @@
 """MCP (Model Context Protocol) server and client contract for command handlers."""
 from __future__ import annotations
 
-from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import logging
-import threading
-import time
 import urllib.error
 import urllib.request
 from typing import Any, Callable, Mapping
@@ -28,43 +25,6 @@ EMPTY_SCHEMA: dict[str, Any] = {
     'additionalProperties': False,
 }
 
-# Upper bound for a tool waiting on the confirmation clip. The announcer is
-# bounded on its own (TTS 5 s, clip start 20 s, clip 10 s); this only guards
-# against a hung speaker call, so it must not be shorter than that.
-ANNOUNCEMENT_WAIT_MAX = 60.0
-
-
-class AnnouncementGate:
-    """Opened by the tool agent when the confirmation clip has finished playing."""
-
-    def __init__(self) -> None:
-        self.done = threading.Event()
-        self.waited = 0.0  # seconds the tool spent blocked in :func:`wait_for_announcement`
-
-    def wait(self, timeout: float = ANNOUNCEMENT_WAIT_MAX) -> None:
-        started = time.monotonic()
-        if not self.done.wait(timeout):
-            LOG.warning('announcement_wait_timeout seconds=%.1f', timeout)
-        self.waited += time.monotonic() - started
-
-
-# Set by the tool agent around ``dispatch`` while the confirmation clip plays
-# on the speaker the tool is about to use (``handle`` runs in the same thread).
-ANNOUNCEMENT: ContextVar[AnnouncementGate | None] = ContextVar('announcement', default=None)
-
-
-def wait_for_announcement() -> None:
-    """Block until the confirmation clip has finished; no-op when none is playing.
-
-    Handlers with ``overlaps_announcement = True`` call this right before they
-    change what the speaker plays, so their slow lookups (favorites, TuneIn,
-    Spotify search) run while the clip is still playing.
-    """
-    gate = ANNOUNCEMENT.get()
-    if gate is not None:
-        gate.wait()
-
-
 @dataclass(frozen=True)
 class MCPTool:
     """One tool exposed by an MCP server with its description and JSON Schema."""
@@ -73,6 +33,13 @@ class MCPTool:
     description: str
     input_schema: Mapping[str, Any] = field(default_factory=lambda: dict(EMPTY_SCHEMA))
     server_id: str = ''
+    # Confirmation: the default phrase spoken around a call (empty = none), its
+    # label in the admin, and its announcement order: 'before' the tool runs,
+    # 'overlap' (the handler waits for the clip before it changes playback) or
+    # 'after' it returned. Remote tools only ever get 'before'.
+    confirmation: str = ''
+    label: str = ''
+    order: str = 'before'
 
     def to_mcp(self) -> dict[str, Any]:
         """Standard MCP ``tools/list`` entry."""
@@ -183,23 +150,31 @@ class MCPServer:
     version: str = '1'
     tools: tuple[MCPTool, ...] = ()
     priority: int = 100  # lower wins when two servers expose the same tool name
-    # True when ``handle`` calls :func:`wait_for_announcement` before it starts
-    # playback, so the tool agent may run it while the confirmation clip plays.
-    overlaps_announcement: bool = False
+    # True for a server that owns the speaker: it plays every confirmation
+    # (:meth:`say`), including those for other servers' tools.
+    speaks: bool = False
 
     def __init__(self) -> None:
         self.config: dict = {}
         self.enabled: bool = False
 
-    def configure(self, config: Mapping) -> None:
-        """Store and validate one section of ``_config/handlers.json``."""
+    def configure(self, config: Mapping, *, clips=None) -> None:
+        """Store and validate one section of ``_config/handlers.json``.
+
+        ``clips`` (:class:`open_lexa.announce.ClipCache`) is for servers that speak.
+        """
         self.config = dict(config or {})
         self.enabled = bool(self.config.get('enabled'))
 
     def list_tools(self) -> list[MCPTool]:
         """Return MCP tools exposed by this server."""
-        return [MCPTool(t.name, t.description, t.input_schema, server_id=self.id)
-                for t in self.tools]
+        return [replace(t, server_id=self.id) for t in self.tools]
+
+    def say(self, key: str, *, error: str | None = None, session: str | None = None) -> bool:
+        """Play the confirmation for ``key`` (a tool name, ``not_understood`` or
+        ``failed``, whose ``{error}`` is filled from ``error``); True when a clip
+        played. Only servers with ``speaks`` do anything. Never raises."""
+        return False
 
     @property
     def tool_names(self) -> frozenset[str]:
@@ -260,7 +235,7 @@ class RemoteMCPServer(MCPServer):
         if config is not None:
             self.configure(config)
 
-    def configure(self, config: Mapping) -> None:
+    def configure(self, config: Mapping, *, clips=None) -> None:
         super().configure(config)
         self.url = str(self.config.get('url') or '').strip()
         self.api_key = str(self.config.get('api_key') or '').strip()

@@ -44,6 +44,8 @@ class Speaker:
         self._log(name, *args)
 
     def play_clip(self, url, title, *, after='full', max_seconds=10.0):
+        if 'clip' in self.fail:
+            raise SonosError('speaker gone')
         self._log('clip', title, after)
         time.sleep(CLIP_SECONDS)
         self._log('clip_end', title)
@@ -125,8 +127,6 @@ def _llm(tool=None, arguments='{}'):
 
 def _world(*, announce=True, lights=None, phrases=None):
     """Wire speaker, handler, clips and dispatcher; returns (speaker, run)."""
-    from open_lexa.announce import Announcer
-
     speaker = Speaker()
     handler = SonosHandler()
     handler.speaker_factory = lambda ip, timeout=5: speaker
@@ -137,14 +137,13 @@ def _world(*, announce=True, lights=None, phrases=None):
                            'phrases': {'lights_on': 'Włączam światło.', **(phrases or {})}}}
     clips = ClipCache(None, lambda text, model, voice: b'ID3' + text.encode())
     clips.prefetch = lambda *args, **kwargs: None
-    dispatcher = Dispatcher(servers)
+    dispatcher = Dispatcher(servers, clips=clips)
     dispatcher.apply_config({'sonos': config, 'lights': {'enabled': True}})
-    announcer = Announcer(clips, speaker_factory=lambda ip, timeout=5: speaker)
-    announcer.configure(config)
 
-    def run(llm):
-        return process('polecenie', llm, dispatcher, session='s1', announce=announcer,
+    def run(llm, text='polecenie'):
+        return process(text, llm, dispatcher, session='s1',
                        receive_started=time.monotonic())
+    run.dispatcher = dispatcher
     return speaker, run
 
 
@@ -266,3 +265,46 @@ def test_empty_phrase_silences_one_tool():
     speaker, run = _world(phrases={'stop': ''})
     run(_llm('stop'))
     assert speaker.events == [('stop',)]
+
+
+def test_skipped_remote_tool_says_failed_with_its_reason():
+    speaker, run = _world(lights=HandlerResult.skipped('no lamp configured'),
+                          phrases={'lights_on': '', 'failed': 'Błąd: {error}'})
+    assert run(_llm('lights_on'))['status'] == 'skipped'
+    assert speaker.events == [('lights_on',), ('clip', 'Błąd: no lamp configured', 'full'),
+                              ('clip_end', 'Błąd: no lamp configured')]
+
+
+def test_empty_transcript_is_silent():
+    speaker, run = _world()
+    assert run(_llm('stop'), text='  ')['status'] == 'empty'
+    assert speaker.events == []
+
+
+def test_unconfigured_llm_says_failed():
+    speaker, run = _world()
+    assert run(None)['status'] == 'unavailable'
+    assert speaker.events == [('clip', FAILED, 'full'), ('clip_end', FAILED)]
+
+
+@pytest.mark.parametrize('tool, arguments, action', [
+    ('play_radio', '{"station": "RMF FM"}', ('play_tunein', 'RMF FM')),
+    ('stop', '{}', ('stop',)),
+    ('resume', '{}', ('play',)),
+])
+def test_a_broken_speaker_does_not_block_the_tool(tool, arguments, action):
+    speaker, run = _world()
+    speaker.fail.add('clip')
+    assert run(_llm(tool, arguments))['status'] == 'handled'
+    assert speaker.events == [action]
+
+
+def test_stt_failure_in_the_worker_says_failed():
+    from test_commands_archive import run_worker
+    from test_server import FakeTranscriber
+
+    speaker, run = _world(phrases={'failed': 'Błąd: {error}'})
+    state = run_worker(FakeTranscriber([RuntimeError('whisper down')]),
+                       dispatcher=run.dispatcher)
+    assert state.failures == 1
+    assert [e[1] for e in speaker.events if e[0] == 'clip'] == ['Błąd: whisper down']

@@ -24,8 +24,9 @@ import threading
 import time
 from dataclasses import replace
 
-from ..base import (HandlerConfigError, HandlerResult, MCPServer, MCPTool,
-                    wait_for_announcement)
+from ...announce import confirmation_phrases
+from ..base import HandlerConfigError, HandlerResult, MCPServer, MCPTool
+from .confirm import Confirmations
 from .sonos import LOG_SESSION, SonosError, SonosSpeaker, timed_step
 from .spotify import SpotifyClient, SpotifyError
 from .tunein import TuneInClient, TuneInError, compact, is_generic_radio
@@ -82,46 +83,64 @@ def _clamp(value, default: int, low: int, high: int) -> int:
         return default
 
 
+# name, description, argument properties, required, then the confirmation:
+# admin label, default phrase, announcement order (see MCPTool.order) and what
+# the clip does to the previous playback (SonosSpeaker.play_clip ``after``):
+# 'none' when the tool starts new playback anyway, 'park' after stop/pause.
+TOOLS = (
+    ('play_music', 'Włącz domyślną playlistę Sonos, np. „włącz muzykę”.', {}, [],
+     'Domyślna playlista', 'Okej, włączam muzykę.', 'overlap', 'none'),
+    ('play_spotify', 'Włącz Spotify lub wyszukaj wskazaną muzykę. '
+     'Nie używaj dla stacji radiowych.',
+     {'search_query': {'type': 'string', 'description': 'Tytuł, artysta lub gatunek; pomiń dla domyślnej playlisty.'}}, [],
+     'Spotify', 'Okej, uruchamiam Spotify.', 'overlap', 'none'),
+    ('queue_spotify', 'Dodaj muzykę ze Spotify do kolejki.',
+     {'search_query': {'type': 'string', 'minLength': 1}}, ['search_query'],
+     'Dodanie do kolejki', 'Okej, dodaję do kolejki.', 'before', 'full'),
+    ('play_radio', 'Włącz wskazaną stację radiową (TuneIn lub ulubione Sonos), '
+     'np. „włącz RMF FM”, „puść Radio 357”.',
+     {'station': {'type': 'string', 'minLength': 1,
+                  'description': 'Nazwa stacji w mianowniku, np. „RMF FM”, „Radio Zet”.'}},
+     ['station'], 'Wybrane radio', 'Okej, włączam radio.', 'overlap', 'none'),
+    ('play_default_radio', 'Włącz domyślne radio, gdy nie podano stacji, '
+     'np. „włącz radio”.', {}, [],
+     'Domyślne radio', 'Okej, włączam radio.', 'overlap', 'none'),
+    ('play_random_radio', 'Włącz losową stację radiową, np. „włącz losowe radio”.', {}, [],
+     'Losowe radio', 'Okej, losuję stację.', 'overlap', 'none'),
+    ('stop', 'Zatrzymaj muzykę.', {}, [], 'Stop', 'Zatrzymuję.', 'after', 'park'),
+    ('pause', 'Wstrzymaj muzykę.', {}, [], 'Pauza', 'Pauza.', 'after', 'park'),
+    ('resume', 'Wznów odtwarzanie.', {}, [], 'Wznowienie', 'Wznawiam.', 'before', 'full'),
+    ('next_track', 'Odtwórz następny utwór.', {}, [],
+     'Następny utwór', 'Następny utwór.', 'after', 'full'),
+    ('previous_track', 'Odtwórz poprzedni utwór.', {}, [],
+     'Poprzedni utwór', 'Poprzedni utwór.', 'after', 'full'),
+    ('volume_up', 'Zwiększ głośność o opcjonalny krok.',
+     {'level': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, [],
+     'Głośniej', 'Głośniej.', 'after', 'full'),
+    ('volume_down', 'Zmniejsz głośność o opcjonalny krok.',
+     {'level': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, [],
+     'Ciszej', 'Ciszej.', 'after', 'full'),
+    ('volume_set', 'Ustaw głośność na podany poziom.',
+     {'level': {'type': 'integer', 'minimum': 0, 'maximum': 100}}, ['level'],
+     'Ustaw głośność', 'Ustawiam głośność.', 'after', 'full'),
+)
+RESTORE = {name: restore for name, *_, restore in TOOLS}
+ORDER = {name: order for name, *_, order, _ in TOOLS}
+
+
 class SonosHandler(MCPServer):
     """Plays Spotify and Sonos favorites through SoCo on one speaker."""
 
     id = 'sonos'
     version = '1'
     priority = 50
-    # Lookups run while the confirmation clip plays; playback waits for its end.
-    overlaps_announcement = True
+    speaks = True  # owns the speaker: plays every confirmation
     tools = tuple(
         MCPTool(name, description, {
             'type': 'object', 'properties': properties,
             'required': required, 'additionalProperties': False,
-        }) for name, description, properties, required in (
-            ('play_music', 'Włącz domyślną playlistę Sonos, np. „włącz muzykę”.', {}, []),
-            ('play_spotify', 'Włącz Spotify lub wyszukaj wskazaną muzykę. '
-             'Nie używaj dla stacji radiowych.',
-             {'search_query': {'type': 'string', 'description': 'Tytuł, artysta lub gatunek; pomiń dla domyślnej playlisty.'}}, []),
-            ('queue_spotify', 'Dodaj muzykę ze Spotify do kolejki.',
-             {'search_query': {'type': 'string', 'minLength': 1}}, ['search_query']),
-            ('play_radio', 'Włącz wskazaną stację radiową (TuneIn lub ulubione Sonos), '
-             'np. „włącz RMF FM”, „puść Radio 357”.',
-             {'station': {'type': 'string', 'minLength': 1,
-                          'description': 'Nazwa stacji w mianowniku, np. „RMF FM”, „Radio Zet”.'}},
-             ['station']),
-            ('play_default_radio', 'Włącz domyślne radio, gdy nie podano stacji, '
-             'np. „włącz radio”.', {}, []),
-            ('play_random_radio', 'Włącz losową stację radiową, np. „włącz losowe radio”.',
-             {}, []),
-            ('stop', 'Zatrzymaj muzykę.', {}, []),
-            ('pause', 'Wstrzymaj muzykę.', {}, []),
-            ('resume', 'Wznów odtwarzanie.', {}, []),
-            ('next_track', 'Odtwórz następny utwór.', {}, []),
-            ('previous_track', 'Odtwórz poprzedni utwór.', {}, []),
-            ('volume_up', 'Zwiększ głośność o opcjonalny krok.',
-             {'level': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, []),
-            ('volume_down', 'Zmniejsz głośność o opcjonalny krok.',
-             {'level': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, []),
-            ('volume_set', 'Ustaw głośność na podany poziom.',
-             {'level': {'type': 'integer', 'minimum': 0, 'maximum': 100}}, ['level']),
-        )
+        }, label=label, confirmation=phrase, order=order)
+        for name, description, properties, required, label, phrase, order, _ in TOOLS
     )
 
     # Overridable in tests; production builds the real clients lazily.
@@ -129,6 +148,7 @@ class SonosHandler(MCPServer):
     spotify_factory = SpotifyClient
     tunein_factory = TuneInClient
     _speaker = None
+    _speaker_key = None
     _spotify = None
     _tunein = None
     # Pre-fetch favorites and the default station after configure (off in tests).
@@ -138,9 +158,10 @@ class SonosHandler(MCPServer):
 
     def __init__(self) -> None:
         super().__init__()
+        self.confirmations = Confirmations(lambda: self.speaker, RESTORE)
         self.configure({})
 
-    def configure(self, config) -> None:
+    def configure(self, config, *, clips=None) -> None:
         super().configure(config)
         self.speaker_ip = str(self.config.get('speaker_ip') or '').strip()
         if self.enabled and not self.speaker_ip:
@@ -156,11 +177,15 @@ class SonosHandler(MCPServer):
         self.spotify_id = str(spotify.get('client_id') or '').strip()
         self.spotify_secret = str(spotify.get('client_secret') or '').strip()
         self.spotify_market = str(spotify.get('market') or 'PL').strip()
-        # Rebuild lazily-created clients so new settings take effect.
-        self._speaker = None
+        # Rebuild lazily-created clients so new settings take effect. The
+        # speaker stays when it is the same one: it remembers parked radio.
+        if self._speaker_key != (self.speaker_ip, self.timeout):
+            self._speaker = None
         self._spotify = None
         self._tunein = None
         self._stations: dict[str, tuple[float, dict]] = {}
+        self.confirmations.configure(self.config, clips, {
+            key: phrase for key, _, phrase in confirmation_phrases([self])})
         if self.enabled and self.warm_cache:
             speaker, tunein = self.speaker, self.tunein  # built here, used by the thread
             self._spawn(lambda: self._warm(speaker, tunein))
@@ -181,6 +206,7 @@ class SonosHandler(MCPServer):
     def speaker(self) -> SonosSpeaker:
         if self._speaker is None:
             self._speaker = self.speaker_factory(self.speaker_ip, timeout=self.timeout)
+            self._speaker_key = (self.speaker_ip, self.timeout)
         return self._speaker
 
     @property
@@ -228,11 +254,19 @@ class SonosHandler(MCPServer):
 
     # --- execution --------------------------------------------------------------------
 
+    def say(self, key: str, *, error: str | None = None, session: str | None = None) -> bool:
+        return self.confirmations.say(key, error=error, session=session)
+
     def handle(self, request) -> HandlerResult:
         if not self.enabled:
             return HandlerResult.skipped('sonos handler is disabled')
         token = LOG_SESSION.set(request.session)
         try:
+            if ORDER.get(request.tool) == 'overlap':
+                # Lookups run while the clip plays; playback waits for its end.
+                with self.confirmations.overlapping(request.tool, request.session):
+                    return self._handle(request)
+            self.confirmations.wait_pending()
             return self._handle(request)
         except (SonosError, SpotifyError, TuneInError) as exc:
             LOG.exception('sonos_tool_error session=%s tool=%s',
@@ -284,7 +318,7 @@ class SonosHandler(MCPServer):
             return self._play_default(source_label='Spotify')
         with timed_step('spotify_search', self._clock):
             result = self._resolve_spotify(query, request.text)
-        wait_for_announcement()
+        self.confirmations.wait_clip()
         self.speaker.play_spotify(result['uri'], result['title'])
         return HandlerResult.handled(f"Gram {result['title']} ze Spotify", **result)
 
@@ -321,12 +355,12 @@ class SonosHandler(MCPServer):
         """Sonos favorite (exact, then radio substring) first, then TuneIn search."""
         favorite = self.speaker.find_favorite(name, radio_only_fuzzy=True)
         if favorite is not None:
-            wait_for_announcement()
+            self.confirmations.wait_clip()
             self.speaker.play_favorite_item(favorite)
             return HandlerResult.handled(f"Włączam {favorite['title']}",
                                          station=favorite['title'], source='favorite')
         station = self._find_station(name)
-        wait_for_announcement()
+        self.confirmations.wait_clip()
         self.speaker.play_tunein(station['id'], station['title'])
         return HandlerResult.handled(f"Włączam {station['title']}", station=station['title'],
                                      station_id=station['id'], source='tunein')
@@ -375,7 +409,7 @@ class SonosHandler(MCPServer):
     def _play_default(self, source_label: str = '') -> HandlerResult:
         """Bare music command: play the configured personal Sonos favorite."""
         if self.default_favorite:
-            wait_for_announcement()
+            self.confirmations.wait_clip()
             title = self.speaker.play_favorite(self.default_favorite)
             label = f' ({source_label})' if source_label else ''
             return HandlerResult.handled(f'Włączam {title}{label}', favorite=title)

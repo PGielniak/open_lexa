@@ -59,11 +59,13 @@ def test_request_timing_stops_at_tool_return(monkeypatch, caplog, status):
     dispatcher = Dispatcher([server])
     dispatcher.apply_config({'test': {'enabled': True}})
 
-    def announce(*args, **kwargs):
+    def say(*args, **kwargs):
         clock.now += 2  # Included before dispatch, excluded after a failed tool
+        return True
+    dispatcher.say = say
 
     caplog.set_level(logging.INFO)
-    result = process('test', llm(), dispatcher, session='abc', announce=announce,
+    result = process('test', llm(), dispatcher, session='abc',
                      receive_started=90.0)  # Includes receive + queue + STT time
     assert result['status'] == status
     timings = [r.getMessage() for r in caplog.records

@@ -570,23 +570,15 @@ def test_slow_tunein_resolution_is_not_cut_off_at_the_default_timeout(monkeypatc
         speaker.play_tunein('s15990', 'Radio ZET')
 
 
-def test_sonos_playback_waits_for_the_announcement_after_the_lookup():
-    from open_lexa.handlers.base import ANNOUNCEMENT, AnnouncementGate, CommandRequest
+def test_sonos_playback_waits_for_the_clip_after_the_lookup():
+    from open_lexa.handlers.base import CommandRequest
 
     handler, calls = _radio_handler(
         favorites=[{'title': 'Trójka', 'uri': 'x-rincon-mp3radio:http://x', 'meta': ''}],
         stations={'RMF FM': [{'id': 's1217', 'title': 'RMF FM'}]})
-
-    class Gate(AnnouncementGate):
-        def wait(self, timeout=None):
-            calls.append(('wait',))
-    assert handler.overlaps_announcement is True
-    token = ANNOUNCEMENT.set(Gate())
-    try:
-        assert handler.handle(CommandRequest('play_radio', {'station': 'RMF FM'})).status == 'handled'
-        assert handler.handle(CommandRequest('play_radio', {'station': 'Trójka'})).status == 'handled'
-    finally:
-        ANNOUNCEMENT.reset(token)
+    handler.confirmations.wait_clip = lambda: calls.append(('wait',))
+    assert handler.handle(CommandRequest('play_radio', {'station': 'RMF FM'})).status == 'handled'
+    assert handler.handle(CommandRequest('play_radio', {'station': 'Trójka'})).status == 'handled'
     assert calls == [('search', 'RMF FM'), ('wait',), ('tunein', 's1217', 'RMF FM'),
                      ('wait',), ('favorite', 'Trójka')]
 

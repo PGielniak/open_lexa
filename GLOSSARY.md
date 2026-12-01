@@ -22,7 +22,10 @@ match without calling the LLM (`fast_path.py`). Its decisions have `source=fast`
 
 **Confirmation**: the short spoken phrase played on the speaker around a tool
 call ("Okej, włączam radio."). `not_understood` and `failed` are the two
-confirmations not tied to a tool. _Avoid_: announcement when you mean the phrase.
+confirmations not tied to a tool. Each tool declares its default phrase
+(`MCPTool.confirmation`); the handler that owns the speaker (`speaks`, the
+Sonos handler, `handlers/sonos/confirm.py`) plays every confirmation, also for
+other handlers' tools. _Avoid_: announcement when you mean the phrase.
 
 **Announcement order**: when a tool's confirmation plays relative to the tool:
 `before`, `overlap` (the clip plays while the tool does its lookups, and

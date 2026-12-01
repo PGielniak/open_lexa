@@ -28,7 +28,7 @@ from open_lexa.handlers import CONFIG_PATH as HANDLERS_CONFIG_PATH
 from open_lexa.handlers import discover as discover_handlers
 from open_lexa.llm import SETTINGS_PATH as LLM_SETTINGS_PATH
 from open_lexa.announce import (DEFAULT_MODEL as DEFAULT_TTS_MODEL, DEFAULT_VOICE as DEFAULT_TTS_VOICE,
-                                PHRASES as ANNOUNCE_PHRASES, phrases_from)
+                                confirmation_phrases, phrases_from)
 from open_lexa.protocol import MAX_BYTES, RATE
 from open_lexa.store import Store, create_store, missing
 from open_lexa.stt import (ConfigError, Transcriber, format_errors, preferred_result,
@@ -199,6 +199,9 @@ def create_app(*, db_path: str, store: Store, username: str, password: str,
     basic = HTTPBasic(realm='Open Lexa admin')
     # Discovered once: the receiver executes these; the admin only shows them.
     handler_plugins = discover_handlers()
+    # (key, label, default) for every confirmation: tool phrases plus generic ones.
+    announce_phrases = confirmation_phrases(handler_plugins)
+    default_phrases = {key: default for key, _, default in announce_phrases}
 
     def auth(credentials: HTTPBasicCredentials = Depends(basic)) -> None:
         ok_user = secrets.compare_digest(credentials.username.encode(), username.encode())
@@ -335,16 +338,16 @@ def create_app(*, db_path: str, store: Store, username: str, password: str,
                  'announce_base_url': announce_stored.get('base_url', ''),
                  'announce_model': announce_stored.get('model') or DEFAULT_TTS_MODEL,
                  'announce_voice': announce_stored.get('voice') or DEFAULT_TTS_VOICE}
-        phrases = phrases_from(announce_stored.get('phrases'))
-        announce_phrases = [{'key': key, 'label': label, 'default': default,
-                             'value': phrases.get(key, '')}
-                            for key, label, default in ANNOUNCE_PHRASES]
+        phrases = phrases_from(announce_stored.get('phrases'), default_phrases)
+        phrase_rows = [{'key': key, 'label': label, 'default': default,
+                        'value': phrases.get(key, '')}
+                       for key, label, default in announce_phrases]
         spotify_secret = str(spotify_stored.get('client_secret') or '')
         return render(request, 'settings.html', s=current, stored=stored is not None,
                       key_hint=f'…{key[-4:]}' if len(key) >= 12 else ('ustawiony' if key else ''),
                       llm=llm_current, llm_stored=llm_stored is not None, llm_key_hint=mask_key(llm_key),
                       sonos=sonos, sonos_stored=bool(handlers_stored),
-                      announce_phrases=announce_phrases,
+                      announce_phrases=phrase_rows,
                       spotify_secret_hint=mask_key(spotify_secret),
                        plugins=[{'id': h.id, 'version': h.version, 'tools': sorted(h.tool_names),
                                 'enabled': bool(handlers_stored.get(h.id, {}).get('enabled'))}
@@ -454,7 +457,7 @@ def create_app(*, db_path: str, store: Store, username: str, password: str,
         sonos_stored = handlers.get('sonos') or {}
         spotify_stored = sonos_stored.get('spotify') or {}
         announce_stored = sonos_stored.get('announce') or {}
-        phrases_stored = phrases_from(announce_stored.get('phrases'))
+        phrases_stored = phrases_from(announce_stored.get('phrases'), default_phrases)
         def field(name: str, previous: dict, key: str | None = None) -> str:
             # A disabled fieldset omits fields; an explicitly emptied field
             # must clear the old value (not silently restore it).
@@ -485,7 +488,7 @@ def create_app(*, db_path: str, store: Store, username: str, password: str,
                 'model': field('announce_model', announce_stored, 'model') or DEFAULT_TTS_MODEL,
                 'voice': field('announce_voice', announce_stored, 'voice') or DEFAULT_TTS_VOICE,
                 'phrases': {key: ' '.join(field(f'phrase_{key}', phrases_stored, key).split())
-                            for key, _, _ in ANNOUNCE_PHRASES},
+                            for key, _, _ in announce_phrases},
             },
         }
         if sonos['enabled'] and not sonos['speaker_ip']:
