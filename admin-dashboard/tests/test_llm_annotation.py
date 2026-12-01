@@ -18,7 +18,9 @@ def test_llm_settings_published_and_old_endpoints_removed(tmp_path):
             'url': 'https://llm.example/v1', 'model': 'my-model', 'api_key': 'secret',
             'receiver_mode': 'always'})
         assert response.status_code == 303
-        assert 'value="secret"' not in client.get('/settings', headers=AUTH).text
+        page = client.get('/settings', headers=AUTH).text
+        assert 'value="secret"' not in page
+        assert '<span class="chip">play_radio</span>' in page  # handler tools listed
         app.state.worker.export()
         payload = json.loads((archive / '_config' / 'llm.json').read_text())
         assert payload['mode'] == 'always' and payload['api_key'] == 'secret'

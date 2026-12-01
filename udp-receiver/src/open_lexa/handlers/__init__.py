@@ -25,8 +25,8 @@ import pkgutil
 import time
 from typing import Any, Mapping
 
-from .base import (CommandHandler, CommandRequest, HandlerConfigError, HandlerResult,
-                   MCPServer, MCPTool, RemoteMCPServer, STATUSES, serve_mcp_http)
+from .base import (CommandRequest, HandlerConfigError, HandlerResult,
+                   MCPServer, MCPTool, RemoteMCPServer, STATUSES)
 
 LOG = logging.getLogger('open_lexa.handlers')
 
@@ -48,9 +48,9 @@ def _log_arguments(value):
 
 CONFIG_PATH = '_config/handlers.json'
 
-__all__ = ['CONFIG_PATH', 'CommandHandler', 'CommandRequest', 'Dispatcher',
+__all__ = ['CONFIG_PATH', 'CommandRequest', 'Dispatcher',
            'HandlerConfigError', 'HandlerResult', 'MCPServer', 'MCPTool',
-           'RemoteMCPServer', 'STATUSES', 'discover', 'serve_mcp_http', 'validate_config']
+           'RemoteMCPServer', 'STATUSES', 'discover', 'validate_config']
 
 
 def validate_config(config: object) -> dict:
@@ -200,29 +200,22 @@ class Dispatcher:
                     self._rebuild_routes()
         return list(self.tools.values())
 
-    def dispatch(self, decision, *, text: str | None = None, stem: str | None = None,
+    def dispatch(self, tool_name: str | None, arguments: Mapping[str, Any] | None = None, *,
+                 source: str | None = None, text: str | None = None, stem: str | None = None,
                  session: str | None = None) -> dict | None:
-        """Execute an LLM-selected MCP tool; returns archive-ready metadata or None."""
-        tool_name = (getattr(decision, 'tool', None)
-                     or getattr(decision, 'command', None)
-                     or getattr(decision, 'intent', None))
-        if not tool_name or not getattr(decision, 'command', tool_name):
+        """Execute one chosen MCP tool; returns archive-ready metadata, or None when
+        no enabled server exposes ``tool_name``."""
+        if not tool_name:
             return None
         handler = self.routes.get(tool_name)
         if handler is None:
             return None
-        raw_args = (getattr(decision, 'arguments_dict', None)
-                    or getattr(decision, 'arguments', None)
-                    or getattr(decision, 'entities_dict', None)
-                    or dict(getattr(decision, 'entities', {}) or {}))
-        arguments = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+        arguments = dict(arguments) if isinstance(arguments, Mapping) else {}
         LOG.info('mcp_call session=%s server=%s tool=%s arguments=%s', session or '-',
                  handler.id, tool_name, json.dumps(_log_arguments(arguments), ensure_ascii=False,
                                                     separators=(',', ':'), default=str))
         request = CommandRequest(tool=tool_name, arguments=arguments, text=text,
-                                 score=getattr(decision, 'score', None),
-                                 source=getattr(decision, 'source', None),
-                                 stem=stem, session=session)
+                                 source=source, stem=stem, session=session)
         started = time.monotonic()
         try:
             result = handler.handle(request)
@@ -241,9 +234,7 @@ class Dispatcher:
                 self.failures[handler.id] = self.failures.get(handler.id, 0) + 1
         meta: dict = {
             'handler': handler.id,
-            'server': handler.id,
             'tool': tool_name,
-            'intent': tool_name,
             'arguments': arguments,
             'status': result.status,
             'response': result.response,
@@ -268,7 +259,6 @@ class Dispatcher:
             result[handler_id] = {
                 'enabled': handler_id in self.enabled,
                 'tools': tool_names,
-                'intents': tool_names,
                 'failures': self.failures.get(handler_id, 0),
                 'status': self._safe_status(handler),
             }

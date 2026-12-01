@@ -94,8 +94,19 @@ def test_remote_mcp_protocol_discovery_and_call():
     methods = []
 
     def transport(url, message, headers, timeout):
+        """A minimal MCP server on the far side of the remote adapter."""
         methods.append(message['method'])
-        return local.handle_mcp(message), {'mcp-session-id': 'test-session'}
+        if 'id' not in message:  # notification
+            return None, {'mcp-session-id': 'test-session'}
+        params = message.get('params') or {}
+        result = {
+            'initialize': lambda: {'protocolVersion': '2025-03-26', 'capabilities': {},
+                                   'serverInfo': {'name': 'local', 'version': '1'}},
+            'tools/list': lambda: {'tools': [t.to_mcp() for t in local.list_tools()]},
+            'tools/call': lambda: local.call_tool(params['name'], params['arguments']).to_mcp(),
+        }[message['method']]()
+        return {'jsonrpc': '2.0', 'id': message['id'], 'result': result}, \
+            {'mcp-session-id': 'test-session'}
 
     remote = RemoteMCPServer('remote', transport=transport)
     remote.configure({'enabled': True, 'url': 'http://localhost/mcp'})

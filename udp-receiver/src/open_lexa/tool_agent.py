@@ -39,10 +39,6 @@ class Decision:
     reply: str | None = None
     duration_ms: int | None = None
 
-    @property
-    def command(self) -> str | None:  # Dispatcher.dispatch reads ``command``
-        return self.tool
-
     def meta(self) -> dict:
         meta = {'source': self.source, 'tool': self.tool}
         if self.duration_ms is not None:
@@ -100,7 +96,9 @@ def _dispatch_announced(announce, dispatcher, decision, *, text, session, stem):
         thread.start()
     token = ANNOUNCEMENT.set(gate if thread is not None else None)
     try:
-        execution = dispatcher.dispatch(decision, text=text, session=session, stem=stem)
+        execution = dispatcher.dispatch(decision.tool, decision.arguments,
+                                        source=decision.source, text=text,
+                                        session=session, stem=stem)
     finally:
         finished = time.monotonic()
         ANNOUNCEMENT.reset(token)

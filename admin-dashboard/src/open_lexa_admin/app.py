@@ -346,7 +346,7 @@ def create_app(*, db_path: str, store: Store, username: str, password: str,
                       sonos=sonos, sonos_stored=bool(handlers_stored),
                       announce_phrases=announce_phrases,
                       spotify_secret_hint=mask_key(spotify_secret),
-                       plugins=[{'id': h.id, 'version': h.version, 'intents': sorted(h.intents),
+                       plugins=[{'id': h.id, 'version': h.version, 'tools': sorted(h.tool_names),
                                 'enabled': bool(handlers_stored.get(h.id, {}).get('enabled'))}
                                for h in handler_plugins],
                        mcp_servers=[{'id': sid, 'url': spec.get('url', ''),
@@ -569,9 +569,9 @@ def create_app(*, db_path: str, store: Store, username: str, password: str,
             if action == 'favorite':
                 title = handler.speaker.play_favorite(str(form.get('favorite') or '').strip() or None)
                 return {'status': 'handled', 'response': f'Włączam {title}', 'error': None}
-            entities = {'search_query': str(form.get('query') or '').strip(),
-                        'level': str(form.get('level') or '').strip()}
-            result = handler.handle(CommandRequest(allowed[action], entities))
+            arguments = {'search_query': str(form.get('query') or '').strip(),
+                         'level': str(form.get('level') or '').strip()}
+            result = handler.handle(CommandRequest(allowed[action], arguments))
             return {'status': result.status, 'response': result.response, 'error': result.error}
 
         try:

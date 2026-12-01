@@ -1,4 +1,4 @@
-"""Polish text normalisation shared by labeling and (later) the receiver's NLU.
+"""Polish text normalisation for phrase matching (fast path, spoken numbers).
 
 STT errors are mostly phonetic, so matching happens on a folded form where
 spellings that sound alike collapse: diacritics are dropped, ó/u, rz/ż and ch/h

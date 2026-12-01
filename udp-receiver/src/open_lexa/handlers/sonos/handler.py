@@ -24,20 +24,13 @@ import threading
 import time
 from dataclasses import replace
 
-from ..base import (CommandHandler, HandlerConfigError, HandlerResult, MCPTool,
+from ..base import (HandlerConfigError, HandlerResult, MCPServer, MCPTool,
                     wait_for_announcement)
 from .sonos import LOG_SESSION, SonosError, SonosSpeaker, timed_step
 from .spotify import SpotifyClient, SpotifyError
 from .tunein import TuneInClient, TuneInError, compact, is_generic_radio
 
 LOG = logging.getLogger('open_lexa.handlers.sonos')
-
-INTENTS = frozenset({
-    'play_music', 'play_spotify', 'queue_spotify',
-    'play_radio', 'play_default_radio', 'play_random_radio',
-    'stop', 'pause', 'resume', 'next_track', 'previous_track',
-    'volume_up', 'volume_down', 'volume_set',
-})
 
 # Only a genre name (not an artist/title) should start a playlist, not the
 # first unrelated track returned by Spotify's multi-type search.
@@ -89,12 +82,11 @@ def _clamp(value, default: int, low: int, high: int) -> int:
         return default
 
 
-class SonosHandler(CommandHandler):
+class SonosHandler(MCPServer):
     """Plays Spotify and Sonos favorites through SoCo on one speaker."""
 
     id = 'sonos'
     version = '1'
-    intents = INTENTS
     priority = 50
     # Lookups run while the confirmation clip plays; playback waits for its end.
     overlaps_announcement = True
@@ -250,49 +242,44 @@ class SonosHandler(CommandHandler):
             LOG_SESSION.reset(token)
 
     def _handle(self, request) -> HandlerResult:
-        intent = request.intent
-        if intent == 'play_spotify':
+        tool = request.tool
+        if tool == 'play_spotify':
             return self._play_spotify(request)
-        if intent == 'queue_spotify':
+        if tool == 'queue_spotify':
             return self._queue_spotify(request)
-        if intent == 'play_music':
-            source = (request.entities.get('source') or '').casefold()
-            if source == 'spotify':
-                if request.entities.get('search_query'):
-                    return self._play_spotify(request)
-                return self._play_default(source_label='Spotify')
+        if tool == 'play_music':
             return self._play_default()
-        if intent == 'play_radio':
-            station = str(request.entities.get('station') or '').strip()
+        if tool == 'play_radio':
+            station = str(request.arguments.get('station') or '').strip()
             if is_generic_radio(station):  # "włącz radio" sent as station="radio"
                 return self._play_station(self.default_radio)
             return self._play_station(station)
-        if intent == 'play_default_radio':
+        if tool == 'play_default_radio':
             return self._play_station(self.default_radio)
-        if intent == 'play_random_radio':
+        if tool == 'play_random_radio':
             return self._play_random_radio()
-        if intent == 'stop':
+        if tool == 'stop':
             self.speaker.stop()
             return HandlerResult.handled('Zatrzymane')
-        if intent == 'pause':
+        if tool == 'pause':
             self.speaker.pause()
             return HandlerResult.handled('Pauza')
-        if intent == 'resume':
+        if tool == 'resume':
             if self.speaker.play() is False:
                 return HandlerResult.skipped('nothing to resume')
             return HandlerResult.handled('Wznawiam')
-        if intent == 'next_track':
+        if tool == 'next_track':
             self.speaker.next()
             return HandlerResult.handled('Następny utwór')
-        if intent == 'previous_track':
+        if tool == 'previous_track':
             self.speaker.previous()
             return HandlerResult.handled('Poprzedni utwór')
-        if intent in ('volume_up', 'volume_down', 'volume_set'):
-            return self._volume(intent, request)
-        return HandlerResult.skipped(f'intent {intent!r} is not executed by this handler')
+        if tool in ('volume_up', 'volume_down', 'volume_set'):
+            return self._volume(tool, request)
+        return HandlerResult.skipped(f'tool {tool!r} is not executed by this handler')
 
     def _play_spotify(self, request) -> HandlerResult:
-        query = (request.entities.get('search_query') or '').strip()
+        query = (request.arguments.get('search_query') or '').strip()
         if not query:
             return self._play_default(source_label='Spotify')
         with timed_step('spotify_search', self._clock):
@@ -302,7 +289,7 @@ class SonosHandler(CommandHandler):
         return HandlerResult.handled(f"Gram {result['title']} ze Spotify", **result)
 
     def _queue_spotify(self, request) -> HandlerResult:
-        query = (request.entities.get('search_query') or '').strip()
+        query = (request.arguments.get('search_query') or '').strip()
         if not query:
             return HandlerResult.skipped('no search query to add to the queue')
         with timed_step('spotify_search', self._clock):
@@ -394,15 +381,15 @@ class SonosHandler(CommandHandler):
             return HandlerResult.handled(f'Włączam {title}{label}', favorite=title)
         return HandlerResult.skipped('set default_favorite in Sonos settings to your playlist')
 
-    def _volume(self, intent: str, request) -> HandlerResult:
+    def _volume(self, tool: str, request) -> HandlerResult:
         current = self.speaker.get_volume()
-        if intent == 'volume_set':
-            level = str(request.entities.get('level') if request.entities.get('level') is not None else '').strip()
+        if tool == 'volume_set':
+            level = str(request.arguments.get('level') if request.arguments.get('level') is not None else '').strip()
             try:
                 target = max(0, min(self.volume_max, int(level)))
             except ValueError:
                 return HandlerResult.skipped(f'no usable volume level in {level!r}')
-        elif intent == 'volume_up':
+        elif tool == 'volume_up':
             step = self._volume_step(request)
             if step is None:
                 return HandlerResult.skipped('invalid volume step')
@@ -418,7 +405,7 @@ class SonosHandler(CommandHandler):
         return HandlerResult.handled(f'Głośność {target}', volume_from=current, volume_to=target)
 
     def _volume_step(self, request) -> int | None:
-        raw = request.entities.get('level')
+        raw = request.arguments.get('level')
         if raw is None or str(raw).strip() == '':
             return self.volume_step
         try:
